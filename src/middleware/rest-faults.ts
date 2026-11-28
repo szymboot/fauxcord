@@ -117,8 +117,8 @@ export function createRestFaultMiddleware(
         bindings.incoming.socket.destroy()
         return c.body(null, 204)
       }
-      if (fault.mode === 'delay') {
-        await runtime.delay(fault, c.req.raw.signal)
+      if (fault.mode === 'delay' || fault.mode === 'hold') {
+        await runtime.wait(fault, c.req.raw.signal)
         if (c.req.raw.signal.aborted) return c.body(null, 204)
       }
       return c.json(

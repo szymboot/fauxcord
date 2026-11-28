@@ -192,3 +192,70 @@ describe('application command selectors', () => {
     expect(isRestFaultApplicationScoped('PUT', '/guilds/222/roles')).toBe(false)
   })
 })
+
+describe('hold mode', () => {
+  const selectors: [string, string, Record<string, unknown>?][] = [
+    ['POST', '/channels/1/messages'],
+    ['POST', '/channels/1/invites'],
+    ['POST', '/channels/1/messages/bulk-delete', { message_id: '2' }],
+    ['POST', '/users/@me/channels', { guild_id: '222', recipient_id: '3' }],
+    ['PATCH', '/channels/1'],
+    ['POST', '/guilds/222/channels'],
+    ['DELETE', '/channels/1/messages/2'],
+    ['PATCH', '/channels/1/messages/2'],
+    ['DELETE', '/channels/1'],
+    ['PUT', '/guilds/222/bans/3'],
+    ['DELETE', '/guilds/222/bans/3'],
+    ['PATCH', '/guilds/222/members/3'],
+    ['PUT', '/guilds/222/members/3/roles/4'],
+    ['DELETE', '/guilds/222/members/3/roles/4'],
+    ['GET', '/guilds/222/audit-logs'],
+    ['GET', '/guilds/222/invites'],
+    ['GET', '/guilds/222/channels'],
+    ['DELETE', '/users/@me/guilds/222'],
+    ['POST', '/interactions/444/callback'],
+    ['GET', '/interactions/444/messages/@original'],
+    ['PATCH', '/interactions/444/messages/@original'],
+    ['DELETE', '/interactions/444/messages/@original'],
+    ['GET', '/guilds/222/members/3'],
+    ['GET', '/guilds/222/voice-states/3'],
+    ['GET', '/guilds/222/roles'],
+    ['GET', '/applications/111/guilds/222/commands'],
+    ['PUT', '/applications/111/guilds/222/commands'],
+    ['GET', '/applications/111/guilds/222/commands/permissions'],
+    ['GET', '/applications/111/guilds/222/commands/5/permissions'],
+    ['PUT', '/applications/111/guilds/222/commands/5/permissions'],
+    ['GET', '/users/3', { guild_id: '222' }],
+    ['GET', '/guilds/222/members', { query: { limit: 2 } }],
+    ['GET', '/guilds/222/bans'],
+    ['GET', '/channels/1/messages'],
+    ['GET', '/channels/1/messages/2'],
+  ]
+
+  it.each(selectors)('accepts %s %s', (method, path, extra) => {
+    expect(
+      validateRestFault({ method, path, mode: 'hold', ...extra })
+    ).toMatchObject({
+      method,
+      path,
+      mode: 'hold',
+      status: 504,
+      code: 0,
+      message: 'Transport failure',
+      times: 1,
+      timeout_ms: 30_000,
+    })
+  })
+
+  it.each([
+    { delay_ms: 1 },
+    { retry_after: 1 },
+    { global: false },
+    { timeout_ms: 60_001 },
+    { status: 399 },
+  ])('rejects %j', (extra) => {
+    expect(
+      validate('DELETE', '/channels/1/messages/2', { mode: 'hold', ...extra })
+    ).toBeUndefined()
+  })
+})

@@ -395,7 +395,9 @@ function migrateInteractionCallbackDeadline(db: Database): void {
 
 /** Preserves legacy controls while admitting bot-scoped user route selectors. */
 function migrateRestFaultSelectors(db: Database): void {
-  db.transaction(() => {
+  // Immediate: another initializer must not alter the schema between the column
+  // read and this connection's own changes.
+  const migrate = db.transaction(() => {
     const columns = db.prepare('PRAGMA table_info(test_rest_faults)').all() as {
       name: string
     }[]
@@ -409,6 +411,7 @@ function migrateRestFaultSelectors(db: Database): void {
       ['expires_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['owner_token', 'TEXT'],
       ['pending_owners', "TEXT NOT NULL DEFAULT '{}'"],
+      ['releases', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
       if (columns.every((column) => column.name !== name))
         db.exec(`ALTER TABLE test_rest_faults ADD COLUMN ${name} ${definition}`)
@@ -428,7 +431,8 @@ function migrateRestFaultSelectors(db: Database): void {
         ON test_rest_faults(method, path, guild_id, query)
         WHERE remaining > 0 AND method = 'GET';
     `)
-  })()
+  })
+  migrate.immediate()
 }
 
 /**

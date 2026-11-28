@@ -101,6 +101,7 @@ import {
   createRestFault,
   getRestFault,
   deleteRestFault,
+  releaseRestFault,
 } from '../services/rest-faults'
 
 /**
@@ -338,6 +339,13 @@ export function createTestRoutes(
   app.get('/_test/rest-faults/:id', (c) => {
     c.header('Cache-Control', 'no-store')
     const fault = getRestFault(db, c.req.param('id'))
+    return fault
+      ? c.json(fault)
+      : c.json({ message: '404: Not Found', code: 0 }, 404)
+  })
+
+  app.post('/_test/rest-faults/:id/release', (c) => {
+    const fault = releaseRestFault(db, c.req.param('id'))
     return fault
       ? c.json(fault)
       : c.json({ message: '404: Not Found', code: 0 }, 404)
