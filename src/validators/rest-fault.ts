@@ -17,7 +17,7 @@ export interface RestFaultRequest {
   message: string
   times: number
   /** Explicit bounded failure mode; omitted for legacy HTTP errors. */
-  mode?: 'rate_limit' | 'delay' | 'disconnect'
+  mode?: 'rate_limit' | 'delay' | 'disconnect' | 'hold'
   retry_after?: number
   global?: boolean
   delay_ms?: number
@@ -341,7 +341,7 @@ export function validateRestFault(
   if (
     mode !== undefined &&
     (typeof mode !== 'string' ||
-      !['rate_limit', 'delay', 'disconnect'].includes(mode))
+      !['rate_limit', 'delay', 'disconnect', 'hold'].includes(mode))
   )
     return undefined
   const timeout = body.timeout_ms === undefined ? 30_000 : body.timeout_ms

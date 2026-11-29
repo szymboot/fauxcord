@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { threadId } from 'node:worker_threads'
 import type { Database } from '../db'
 import { generateSnowflake } from '../snowflake'
 import {
@@ -28,7 +29,7 @@ export interface RestFault extends RestFaultRequest {
   remaining: number
   consumed: number
   /** Present only for explicit bounded modes. */
-  state?: 'armed' | 'delaying' | 'exhausted' | 'expired'
+  state?: 'armed' | 'delaying' | 'holding' | 'exhausted' | 'expired'
   expires_at?: string
   outcomes?: RestFaultOutcomes
 }
@@ -50,6 +51,7 @@ interface StoredRestFault extends Omit<
 export interface RestFaultOutcomes {
   pending: number
   delayed: number
+  held: number
   responded: number
   cancelled: number
   disconnected: number
@@ -57,13 +59,25 @@ export interface RestFaultOutcomes {
 
 /** Creates independent zeroed counters for a bounded control. */
 function emptyOutcomes(): RestFaultOutcomes {
-  return { pending: 0, delayed: 0, responded: 0, cancelled: 0, disconnected: 0 }
+  return {
+    pending: 0,
+    delayed: 0,
+    held: 0,
+    responded: 0,
+    cancelled: 0,
+    disconnected: 0,
+  }
 }
 
-/** Resources for one delayed attempt, removed as soon as it finishes. */
+/** How one live attempt ended. */
+type AttemptOutcome = 'responded' | 'cancelled' | 'disconnected'
+
+/** Resources for one delayed or held attempt, removed as soon as it finishes. */
 interface PendingAttempt {
   id: string
-  finish: (outcome: 'responded' | 'cancelled' | 'disconnected') => void
+  /** Release count of the control when a held attempt entered its hold. */
+  releases?: number
+  finish: (outcome: AttemptOutcome) => void
   timer?: ReturnType<typeof setTimeout>
   onAbort?: () => void
 }
@@ -74,13 +88,42 @@ const activeOwners = new Map<string, RestFaultRuntime>()
 /** Persisted resource owner, never exposed by the control API. */
 interface PendingOwner {
   pid: number
+  /** Thread of that process holding the waits; `0` is the main thread. */
+  thread?: number
   count: number
+  /** Held attempts that no release has counted yet. */
+  unreleased?: number
 }
 
-/** Checks whether a process can still own a delay without sending it a signal. */
-function ownerIsAlive(id: string, owner: PendingOwner): boolean {
+/** Whether a release committed since a held attempt entered covers it. */
+function isReleased(
+  attempt: PendingAttempt,
+  releases: number | undefined
+): boolean {
+  return (
+    attempt.releases !== undefined &&
+    releases !== undefined &&
+    releases > attempt.releases
+  )
+}
+
+/** How long past its control's lifetime another thread's wait stays trusted. */
+const FOREIGN_THREAD_GRACE_MS = 5000
+
+/**
+ * Checks whether a persisted owner can still hold a wait, without signalling
+ * its process. Another thread of this process cannot be observed, so it is
+ * trusted until shortly after the control's lifetime, which bounds every wait.
+ */
+function ownerIsAlive(
+  id: string,
+  owner: PendingOwner,
+  expiresAt: number
+): boolean {
   if (owner.pid === process.pid)
-    return activeOwners.get(id)?.ownsPending() ?? false
+    return owner.thread === undefined || owner.thread === threadId
+      ? (activeOwners.get(id)?.ownsPending() ?? false)
+      : Date.now() < expiresAt + FOREIGN_THREAD_GRACE_MS
   try {
     process.kill(owner.pid, 0)
     return true
@@ -89,18 +132,24 @@ function ownerIsAlive(id: string, owner: PendingOwner): boolean {
   }
 }
 
-/** Recovers abandoned waits while preserving live owners on other connections. */
+/**
+ * Recovers abandoned waits while preserving live owners on other connections.
+ * Abandoned waits are cancelled, except holds a release had already counted.
+ */
 export function recoverRestFaultOutcomes(db: Database): void {
   db.transaction(() => {
     const rows = db
       .prepare(
-        `SELECT id, outcomes, pending_owners FROM test_rest_faults
+        `SELECT id, outcomes, pending_owners, expires_at,
+        json_extract(options, '$.mode') AS mode FROM test_rest_faults
       WHERE COALESCE(json_extract(outcomes, '$.pending'), 0) > 0`
       )
       .all() as {
       id: string
       outcomes: string
       pending_owners: string
+      expires_at: number
+      mode: string | null
     }[]
     for (const row of rows) {
       const outcomes = {
@@ -113,8 +162,11 @@ export function recoverRestFaultOutcomes(db: Database): void {
       >
       const live: Record<string, PendingOwner> = {}
       let pending = 0
+      let released = 0
       for (const [id, owner] of Object.entries(owners)) {
-        if (!ownerIsAlive(id, owner)) {
+        if (!ownerIsAlive(id, owner, row.expires_at)) {
+          if (row.mode === 'hold')
+            released += owner.count - (owner.unreleased ?? 0)
           continue
         }
 
@@ -122,7 +174,8 @@ export function recoverRestFaultOutcomes(db: Database): void {
         pending += owner.count
       }
       if (pending === outcomes.pending) continue
-      outcomes.cancelled += outcomes.pending - pending
+      outcomes.responded += released
+      outcomes.cancelled += outcomes.pending - pending - released
       outcomes.pending = pending
       db.prepare(
         'UPDATE test_rest_faults SET outcomes = ?, pending_owners = ? WHERE id = ?'
@@ -157,8 +210,15 @@ export class RestFaultRuntime {
     return this.db.open && this.pending.size > 0
   }
 
-  /** Updates counters and pending ownership in one SQLite transaction. */
-  record(id: string, changes: Partial<RestFaultOutcomes>): void {
+  /**
+   * Updates counters and pending ownership in one SQLite transaction.
+   * `unreleased` changes how many of this owner's holds a release can count.
+   */
+  record(
+    id: string,
+    changes: Partial<RestFaultOutcomes>,
+    unreleased = 0
+  ): void {
     if (!this.db.open) return
     this.db
       .transaction(() => {
@@ -167,6 +227,7 @@ export class RestFaultRuntime {
             `UPDATE test_rest_faults SET outcomes = json_set(outcomes,
       '$.pending', COALESCE(json_extract(outcomes, '$.pending'), 0) + ?,
       '$.delayed', COALESCE(json_extract(outcomes, '$.delayed'), 0) + ?,
+      '$.held', COALESCE(json_extract(outcomes, '$.held'), 0) + ?,
       '$.responded', COALESCE(json_extract(outcomes, '$.responded'), 0) + ?,
       '$.cancelled', COALESCE(json_extract(outcomes, '$.cancelled'), 0) + ?,
       '$.disconnected', COALESCE(json_extract(outcomes, '$.disconnected'), 0) + ?)
@@ -175,6 +236,7 @@ export class RestFaultRuntime {
           .run(
             changes.pending ?? 0,
             changes.delayed ?? 0,
+            changes.held ?? 0,
             changes.responded ?? 0,
             changes.cancelled ?? 0,
             changes.disconnected ?? 0,
@@ -187,7 +249,9 @@ export class RestFaultRuntime {
             `UPDATE test_rest_faults SET pending_owners =
           CASE WHEN COALESCE(json_extract(pending_owners, ?), 0) + ? <= 0
           THEN json_remove(pending_owners, ?)
-          ELSE json_set(pending_owners, ?, json_object('pid', ?, 'count',
+          ELSE json_set(pending_owners, ?, json_object('pid', ?, 'thread', ?,
+            'count', COALESCE(json_extract(pending_owners, ?), 0) + ?,
+            'unreleased',
             COALESCE(json_extract(pending_owners, ?), 0) + ?)) END
           WHERE id = ?`
           )
@@ -197,8 +261,11 @@ export class RestFaultRuntime {
             ownerPath,
             ownerPath,
             process.pid,
+            threadId,
             ownerPath + '.count',
             changes.pending,
+            ownerPath + '.unreleased',
+            unreleased,
             id
           )
       })
@@ -214,43 +281,90 @@ export class RestFaultRuntime {
     }
   }
 
-  /** Checks only this connection's resources after shared-file invalidation. */
+  /** Checks only this connection's resources after shared-file changes. */
   private pruneOwn(): void {
     for (const attempt of this.pending) {
       const row = this.db
-        .prepare('SELECT expires_at FROM test_rest_faults WHERE id = ?')
-        .get(attempt.id) as { expires_at: number } | undefined
+        .prepare(
+          'SELECT expires_at, releases FROM test_rest_faults WHERE id = ?'
+        )
+        .get(attempt.id) as { expires_at: number; releases: number } | undefined
       if (!row || row.expires_at <= Date.now()) attempt.finish('cancelled')
+      else if (isReleased(attempt, row.releases)) attempt.finish('responded')
     }
   }
 
-  /** Waits before an error response, never resuming the mutating route. */
-  async delay(fault: RestFault, signal: AbortSignal): Promise<void> {
+  /**
+   * Records the end of a live attempt. A release committed before it wins over
+   * a disconnect, expiry or shutdown that this process observes afterwards.
+   * An attempt that recovery already accounted for is not counted again.
+   */
+  private leave(attempt: PendingAttempt, outcome: AttemptOutcome): void {
+    if (!this.db.open) return
+    this.db
+      .transaction(() => {
+        const control = this.db
+          .prepare(
+            `SELECT releases, json_extract(pending_owners, ?) AS reserved
+            FROM test_rest_faults WHERE id = ?`
+          )
+          .get(`$."${this.ownerId}".count`, attempt.id) as
+          { releases: number; reserved: number | null } | undefined
+        if (!control?.reserved) return
+        const released = isReleased(attempt, control.releases)
+        this.record(
+          attempt.id,
+          { pending: -1, [released ? 'responded' : outcome]: 1 },
+          !released && attempt.releases !== undefined ? -1 : 0
+        )
+      })
+      .immediate()
+  }
+
+  /**
+   * Waits before an error response, never resuming the mutating route. A delay
+   * ends after `delay_ms`, a hold when its control is released; the control's
+   * lifetime bounds both.
+   */
+  async wait(fault: RestFault, signal: AbortSignal): Promise<void> {
     recoverRestFaultOutcomes(this.db)
-    const reserved =
-      !this.isClosed &&
-      this.db
-        .transaction(() => {
-          const row = this.db
-            .prepare(
-              `SELECT COALESCE(SUM(json_extract(outcomes, '$.pending')), 0) AS pending FROM test_rest_faults`
+    const hold = fault.mode === 'hold'
+    const expiresAt = Date.parse(fault.expires_at ?? '')
+    // Entering the wait and reading the release count in one transaction
+    // decides whether a concurrent release includes this attempt. The lifetime
+    // may have ended since the claim, also while waiting for the write lock.
+    const reserved = this.isClosed
+      ? undefined
+      : this.db
+          .transaction(() => {
+            const row = this.db
+              .prepare(
+                `SELECT COALESCE(SUM(json_extract(outcomes, '$.pending')), 0) AS pending FROM test_rest_faults`
+              )
+              .get() as { pending: number }
+            if (row.pending >= 256 || expiresAt <= Date.now()) return undefined
+            this.record(
+              fault.id,
+              { pending: 1, ...(hold ? { held: 1 } : { delayed: 1 }) },
+              hold ? 1 : 0
             )
-            .get() as { pending: number }
-          if (row.pending >= 256) return false
-          this.record(fault.id, { pending: 1, delayed: 1 })
-          return true
-        })
-        .immediate()
+            const control = this.db
+              .prepare('SELECT releases FROM test_rest_faults WHERE id = ?')
+              .get(fault.id) as { releases: number } | undefined
+            return { releases: control?.releases ?? 0 }
+          })
+          .immediate()
     if (!reserved) {
       this.record(fault.id, { cancelled: 1 })
       return
     }
     await new Promise<void>((resolve) => {
       let finished = false
-      const deadline = Date.parse(fault.expires_at ?? '') - Date.now()
-      const delay = fault.delay_ms ?? 0
+      const deadline = expiresAt - Date.now()
+      const delay = hold ? Infinity : (fault.delay_ms ?? 0)
       const attempt: PendingAttempt = {
         id: fault.id,
+        ...(hold && { releases: reserved.releases }),
         finish: (outcome) => {
           if (finished) return
           finished = true
@@ -263,7 +377,7 @@ export class RestFaultRuntime {
             clearInterval(this.monitor)
             this.monitor = undefined
           }
-          this.record(fault.id, { pending: -1, [outcome]: 1 })
+          this.leave(attempt, outcome)
           resolve()
         },
       }
@@ -290,7 +404,7 @@ export class RestFaultRuntime {
     })
   }
 
-  /** Releases every live delay before server drain and prohibits new controls. */
+  /** Ends every live wait before server drain and prohibits new controls. */
   shutdown(disarm = true): void {
     this.isClosed = true
     if (disarm && this.db.open)
@@ -316,9 +430,12 @@ export function getRestFaultRuntime(db: Database): RestFaultRuntime {
   return runtime
 }
 
-/** Expires unused attempts and cancels deleted or reassigned ownership. */
-export function pruneRestFaults(db: Database): void {
-  recoverRestFaultOutcomes(db)
+/**
+ * Removes controls whose ownership or scope changed and disarms expired ones.
+ * Writes that depend on this repeat it under their lock: another connection can
+ * commit, or a deadline pass, after the earlier pruning.
+ */
+function invalidateRestFaults(db: Database): void {
   db.prepare(
     `DELETE FROM test_rest_faults WHERE owner_token IS NOT NULL AND
     (owner_token != (SELECT bot_token FROM guilds WHERE id = guild_id)
@@ -329,6 +446,12 @@ export function pruneRestFaults(db: Database): void {
     `UPDATE test_rest_faults SET remaining = 0
     WHERE expires_at > 0 AND expires_at <= ? AND remaining > 0`
   ).run(Date.now())
+}
+
+/** Expires unused attempts and cancels deleted or reassigned ownership. */
+export function pruneRestFaults(db: Database): void {
+  recoverRestFaultOutcomes(db)
+  invalidateRestFaults(db)
   getRestFaultRuntime(db).prune()
 }
 
@@ -365,7 +488,9 @@ function deserializeFault(
       outcomes: evidence,
       state:
         evidence.pending > 0
-          ? 'delaying'
+          ? configuration.mode === 'hold'
+            ? 'holding'
+            : 'delaying'
           : Date.now() >= expiresAt
             ? 'expired'
             : fault.remaining === 0
@@ -571,7 +696,12 @@ export function createRestFault(
   if (getRestFaultRuntime(db).isClosed) return 'CONFLICT'
   pruneRestFaults(db)
   // Serialize conflict checking and insertion across SQLite connections.
-  return db.transaction(() => insertRestFault(db, request)).immediate()
+  return db
+    .transaction(() => {
+      invalidateRestFaults(db)
+      return insertRestFault(db, request)
+    })
+    .immediate()
 }
 
 /** Retrieves one control's configuration and exact consumption counters. */
@@ -580,6 +710,63 @@ export function getRestFault(db: Database, id: string): RestFault | undefined {
   return deserializeFault(
     db.prepare('SELECT * FROM test_rest_faults WHERE id = ?').get(id) as
       StoredRestFault | undefined
+  )
+}
+
+/** A control together with the number of held attempts one release ended. */
+export interface ReleasedRestFault extends RestFault {
+  released: number
+}
+
+/**
+ * Releases every attempt a `hold` control holds at this moment, without
+ * disarming it. Waits of this process finish before this returns; those of
+ * another process sharing the file finish on its bounded live-wait check. Any
+ * other control, or one with no unreleased hold, releases zero attempts.
+ */
+export function releaseRestFault(
+  db: Database,
+  id: string
+): ReleasedRestFault | undefined {
+  pruneRestFaults(db)
+  // Counting and marking in one transaction covers exactly the holds entered
+  // before it that no earlier release counted, even if still being answered.
+  const result = db
+    .transaction(() => {
+      // Reconciled under the write lock: never count an abandoned owner's holds
+      // or release a control that has just been invalidated.
+      recoverRestFaultOutcomes(db)
+      invalidateRestFaults(db)
+      const row = db
+        .prepare('SELECT * FROM test_rest_faults WHERE id = ?')
+        .get(id) as StoredRestFault | undefined
+      const found = deserializeFault(row)
+      if (!row || !found) return undefined
+      const owners = JSON.parse(row.pending_owners) as Record<
+        string,
+        PendingOwner
+      >
+      let released = 0
+      if (row.expires_at > Date.now())
+        for (const owner of Object.values(owners)) {
+          released += owner.unreleased ?? 0
+          owner.unreleased = 0
+        }
+      if (released > 0)
+        db.prepare(
+          `UPDATE test_rest_faults SET releases = releases + 1,
+          pending_owners = ? WHERE id = ?`
+        ).run(JSON.stringify(owners), id)
+      return { found, released }
+    })
+    .immediate()
+  // Pruning during the read applies the release to this process's waits. A
+  // control removed meanwhile is reported as the release found it.
+  return (
+    result && {
+      ...(getRestFault(db, id) ?? result.found),
+      released: result.released,
+    }
   )
 }
 
@@ -766,10 +953,8 @@ export function consumeRestFault(
     query = JSON.stringify(normalized)
   }
   // SQLite's single statement is atomic, including concurrent HTTP attempts.
-  return deserializeFault(
-    db
-      .prepare(
-        `UPDATE test_rest_faults
+  const claim = db.prepare(
+    `UPDATE test_rest_faults
     SET remaining = remaining - 1, consumed = consumed + 1
     WHERE id = (
       SELECT f.id FROM test_rest_faults f JOIN guilds g ON g.id = f.guild_id
@@ -791,8 +976,11 @@ export function consumeRestFault(
       LIMIT 1
     )
     RETURNING *`
-      )
-      .get(
+  )
+  const claimed = db
+    .transaction(() => {
+      invalidateRestFaults(db)
+      return claim.get(
         method,
         path,
         query,
@@ -806,7 +994,9 @@ export function consumeRestFault(
         clientId ?? null,
         Number(applicationScoped)
       ) as StoredRestFault | undefined
-  )
+    })
+    .immediate()
+  return deserializeFault(claimed)
 }
 
 /** Clears controls and history globally or only in a bot's current guilds. */

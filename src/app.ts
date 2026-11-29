@@ -103,7 +103,7 @@ export function buildApp(
   /** Disarms page holds before closing the HTTP server. */
   shutdownRestPageHolds: () => void
   shutdownRestMemberReadHolds: () => void
-  /** Cancels transport delays before HTTP shutdown. */
+  /** Cancels transport delays and holds before HTTP shutdown. */
   shutdownRestFaults: () => void
 } {
   const app = new Hono<AppEnv>()

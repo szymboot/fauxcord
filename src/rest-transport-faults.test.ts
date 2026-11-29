@@ -59,7 +59,7 @@ function send(init: RequestInit = {}): Promise<Response> {
 
 /** Arms an existing scoped REST control with an explicit failure mode. */
 async function arm(
-  mode: 'rate_limit' | 'delay' | 'disconnect',
+  mode: 'rate_limit' | 'delay' | 'disconnect' | 'hold',
   overrides: Record<string, unknown> = {}
 ): Promise<RestFault> {
   const response = await request('/_test/rest-faults', {
@@ -97,6 +97,9 @@ async function waitFor(
 /** Real isolated HTTP process serving the same persisted SQLite file. */
 interface HttpWorker {
   baseUrl: string
+  /** Suspends the process so it observes nothing until resumed. */
+  pause: () => void
+  resume: () => void
   stop: (crash?: boolean) => Promise<void>
 }
 
@@ -161,11 +164,24 @@ async function httpWorker(): Promise<HttpWorker> {
   async function stop(crash = false): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) return
     if (crash || !child.connected) child.kill('SIGKILL')
-    else child.send('close')
+    else {
+      // A paused process could not handle the close message.
+      child.kill('SIGCONT')
+      child.send('close')
+    }
     await exited.promise
   }
   try {
-    return { baseUrl: await ready.promise, stop }
+    return {
+      baseUrl: await ready.promise,
+      pause: () => {
+        child.kill('SIGSTOP')
+      },
+      resume: () => {
+        child.kill('SIGCONT')
+      },
+      stop,
+    }
   } catch (error) {
     await stop(true)
     throw error
@@ -175,7 +191,8 @@ async function httpWorker(): Promise<HttpWorker> {
 /** Configures one test-owned persisted HTTP worker through the public API. */
 async function prepareWorker(
   worker: HttpWorker,
-  times = 2
+  times = 2,
+  policy?: Record<string, unknown>
 ): Promise<RestFault> {
   const setup = await fetch(worker.baseUrl + '/_test/setup', {
     method: 'POST',
@@ -196,8 +213,7 @@ async function prepareWorker(
     body: JSON.stringify({
       method: 'POST',
       path,
-      mode: 'delay',
-      delay_ms: 60_000,
+      ...(policy ?? { mode: 'delay', delay_ms: 60_000 }),
       timeout_ms: 60_000,
       times,
     }),
@@ -505,31 +521,56 @@ describe('bounded REST transport control contracts over real HTTP', () => {
     10_000
   )
 
-  it('recovers abandoned ownership after an actual HTTP process crash', async () => {
+  it('releases a held attempt through another process serving the same database', async () => {
     const first = await httpWorker()
     let second: HttpWorker | undefined
     try {
-      const fault = await prepareWorker(first)
-      const pending = fetch(first.baseUrl + path, {
-        method: 'POST',
-        headers: { Authorization: TOKEN },
-        body: '{}',
-        signal: AbortSignal.timeout(3000),
-      })
-      const disconnected = expect(pending).rejects.toThrow()
+      const fault = await prepareWorker(first, 2, { mode: 'hold' })
+      /** Sends one attempt that the first process holds. */
+      const attempt = (): Promise<number> =>
+        select(
+          fetch(first.baseUrl + path, {
+            method: 'POST',
+            headers: { Authorization: TOKEN },
+            body: '{}',
+            signal: AbortSignal.timeout(5000),
+          }),
+          (response) => response.status
+        )
+      const held = attempt()
       await workerArrival(first, fault.id)
-      await first.stop(true)
-      await disconnected
       second = await httpWorker()
-      const observation = await fetch(
-        second.baseUrl + `/_test/rest-faults/${fault.id}`
-      )
-      await expect(observation.json()).resolves.toMatchObject({
-        consumed: 1,
-        remaining: 1,
-        state: 'armed',
-        outcomes: { pending: 0, delayed: 1, cancelled: 1, responded: 0 },
-      })
+      const control = second.baseUrl + `/_test/rest-faults/${fault.id}`
+      const released = await fetch(control + '/release', { method: 'POST' })
+      expect(released.status).toBe(200)
+      await expect(released.json()).resolves.toMatchObject({ released: 1 })
+      // No request to first: its own live-wait check applies the release.
+      expect(await held).toBe(504)
+      await expect
+        .poll(() => select(fetch(control), (response) => response.json()))
+        .toMatchObject({
+          state: 'armed',
+          outcomes: { pending: 0, held: 1, responded: 1, cancelled: 0 },
+        })
+
+      // The earlier release does not cover a later arrival.
+      const later = attempt()
+      const arrived = {
+        state: 'holding',
+        consumed: 2,
+        outcomes: { pending: 1, held: 2, responded: 1 },
+      }
+      await expect
+        .poll(() => select(fetch(control), (response) => response.json()))
+        .toMatchObject(arrived)
+      // Several live-wait checks pass without releasing it.
+      await sleep(100)
+      await expect(
+        select(fetch(control), (response) => response.json())
+      ).resolves.toMatchObject(arrived)
+      const again = await fetch(control + '/release', { method: 'POST' })
+      await expect(again.json()).resolves.toMatchObject({ released: 1 })
+      expect(await later).toBe(504)
       const messages = await fetch(
         second.baseUrl + `/_test/messages/${channel}`
       )
@@ -540,14 +581,147 @@ describe('bounded REST transport control contracts over real HTTP', () => {
     }
   }, 10_000)
 
-  it.each(['rate_limit', 'delay', 'disconnect'] as const)(
+  it('counts a hold in one release only, and a later abort does not undo it', async () => {
+    const first = await httpWorker()
+    let second: HttpWorker | undefined
+    try {
+      const fault = await prepareWorker(first, 1, { mode: 'hold' })
+      const controller = new AbortController()
+      const held = fetch(first.baseUrl + path, {
+        method: 'POST',
+        headers: { Authorization: TOKEN },
+        body: '{}',
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+      })
+      const aborted = expect(held).rejects.toThrow()
+      await workerArrival(first, fault.id)
+      second = await httpWorker()
+      const control = second.baseUrl + `/_test/rest-faults/${fault.id}`
+      /** Releases through the process that does not own the held attempt. */
+      const release = (): Promise<unknown> =>
+        select(fetch(control + '/release', { method: 'POST' }), (response) =>
+          response.json()
+        )
+      // The owner can neither answer the attempt nor see the abort yet.
+      first.pause()
+      await expect(release()).resolves.toMatchObject({ released: 1 })
+      await expect(release()).resolves.toMatchObject({
+        released: 0,
+        state: 'holding',
+        outcomes: { pending: 1, responded: 0 },
+      })
+      controller.abort()
+      await aborted
+      first.resume()
+      await expect
+        .poll(() => select(fetch(control), (response) => response.json()))
+        .toMatchObject({
+          state: 'exhausted',
+          outcomes: {
+            pending: 0,
+            held: 1,
+            responded: 1,
+            disconnected: 0,
+            cancelled: 0,
+          },
+        })
+    } finally {
+      await second?.stop()
+      await first.stop()
+    }
+  }, 10_000)
+
+  it('records a released hold as responded when its owner crashes before answering', async () => {
+    const first = await httpWorker()
+    let second: HttpWorker | undefined
+    try {
+      const fault = await prepareWorker(first, 1, { mode: 'hold' })
+      const held = fetch(first.baseUrl + path, {
+        method: 'POST',
+        headers: { Authorization: TOKEN },
+        body: '{}',
+        signal: AbortSignal.timeout(5000),
+      })
+      const disconnected = expect(held).rejects.toThrow()
+      await workerArrival(first, fault.id)
+      second = await httpWorker()
+      const control = second.baseUrl + `/_test/rest-faults/${fault.id}`
+      first.pause()
+      await expect(
+        select(fetch(control + '/release', { method: 'POST' }), (response) =>
+          response.json()
+        )
+      ).resolves.toMatchObject({ released: 1 })
+      await first.stop(true)
+      await disconnected
+      await expect(
+        select(fetch(control), (response) => response.json())
+      ).resolves.toMatchObject({
+        state: 'exhausted',
+        outcomes: { pending: 0, held: 1, responded: 1, cancelled: 0 },
+      })
+    } finally {
+      await second?.stop()
+      await first.stop()
+    }
+  }, 10_000)
+
+  it.each([
+    ['delay', { mode: 'delay', delay_ms: 60_000 }, { delayed: 1, held: 0 }],
+    ['hold', { mode: 'hold' }, { delayed: 0, held: 1 }],
+  ])(
+    'recovers abandoned %s ownership after an actual HTTP process crash',
+    async (_mode, policy, entered) => {
+      const first = await httpWorker()
+      let second: HttpWorker | undefined
+      try {
+        const fault = await prepareWorker(first, 2, policy)
+        const pending = fetch(first.baseUrl + path, {
+          method: 'POST',
+          headers: { Authorization: TOKEN },
+          body: '{}',
+          signal: AbortSignal.timeout(3000),
+        })
+        const disconnected = expect(pending).rejects.toThrow()
+        await workerArrival(first, fault.id)
+        await first.stop(true)
+        await disconnected
+        second = await httpWorker()
+        // An abandoned attempt is not available to release.
+        const released = await fetch(
+          second.baseUrl + `/_test/rest-faults/${fault.id}/release`,
+          { method: 'POST' }
+        )
+        await expect(released.json()).resolves.toMatchObject({ released: 0 })
+        const observation = await fetch(
+          second.baseUrl + `/_test/rest-faults/${fault.id}`
+        )
+        await expect(observation.json()).resolves.toMatchObject({
+          consumed: 1,
+          remaining: 1,
+          state: 'armed',
+          outcomes: { pending: 0, ...entered, cancelled: 1, responded: 0 },
+        })
+        const messages = await fetch(
+          second.baseUrl + `/_test/messages/${channel}`
+        )
+        await expect(messages.json()).resolves.toEqual({ messages: [] })
+      } finally {
+        await second?.stop()
+        await first.stop()
+      }
+    },
+    10_000
+  )
+
+  it.each(['rate_limit', 'delay', 'disconnect', 'hold'] as const)(
     'invalidates %s controls immediately when public setup moves their channel',
     async (mode) => {
       const fault = await arm(mode, {
         times: 2,
         ...(mode === 'delay' && { delay_ms: 60_000 }),
       })
-      const pending = mode === 'delay' ? send() : undefined
+      const pending = mode === 'delay' || mode === 'hold' ? send() : undefined
       if (pending) await waitFor(fault.id, { outcomes: { pending: 1 } })
       const setup = await request('/_test/setup', {
         method: 'POST',

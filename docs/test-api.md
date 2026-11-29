@@ -1219,7 +1219,7 @@ issuing that exact request, regardless of token or body.
 
 Ban removal (`DELETE /guilds/{guildId}/bans/{userId}`) uses the same caller
 scope as ban creation (`PUT`): without `mode`, any authenticated Bot or Bearer
-caller issuing that exact request can consume it. Explicit `delay`,
+caller issuing that exact request can consume it. Explicit `delay`, `hold`,
 `disconnect`, and `rate_limit` modes bind to the Guild's registered owning Bot
 token; other Bots and Bearer callers follow their ordinary route without
 consuming the control. The Guild must exist (`404` otherwise), but the User
@@ -1240,12 +1240,12 @@ unknown Channels, DMs/group DMs, or Channels without an existing Guild return
 `recipient_id`, and invite creation also rejects `query`.
 
 Mode-omitted invite creation follows message sending: any authenticated caller
-issuing the exact request consumes it. Explicit `rate_limit`, `delay`, and
-`disconnect` modes bind the owning Bot for both invite selectors and use the
+issuing the exact request consumes it. Explicit `rate_limit`, `delay`, `hold`,
+and `disconnect` modes bind the owning Bot for both invite selectors and use the
 same bounds, expiry, outcome counters, conflicts, cancellation, and reset
 semantics below. Every selected failure runs before the native route: creation
-creates **no Invite**, and listing changes nothing. Delays never resume the
-native operation, including after cancellation or expiry. Retries after
+creates **no Invite**, and listing changes nothing. Delays and holds never resume
+the native operation, including after cancellation or expiry. Retries after
 exhaustion/removal/expiry run the ordinary invite routes and validation.
 `times`, `remaining`, and `consumed` track attempts across all three API prefixes;
 inspection retains exhausted evidence until cancellation or cleanup. Coverage
@@ -1286,13 +1286,14 @@ method/path returns `409`, including when switching failure modes. Exhaustion
 allows rearming and retains the old control's `remaining`/`consumed` evidence
 independently of the failed native operation. Cancellation removes that history.
 
-All explicit modes (`rate_limit`, `delay`, `disconnect`) use the existing bounds,
-TTL and outcome counters below. Expiry or cancellation of a delayed attempt
-never resumes the native edit. Channel/Guild deletion, setup deletion, and
-global or owning-token reset remove both active and exhausted controls. Moving
-the Channel to another Guild or reassigning its Guild's owning token invalidates
-the old control. Legacy faults on this new selector also bind the original
-owner; older selectors keep their existing behavior.
+All explicit modes (`rate_limit`, `delay`, `hold`, `disconnect`) use the existing
+bounds, TTL and outcome counters below. Expiry or cancellation of a delayed or
+held attempt, or release of a held one, never resumes the native edit.
+Channel/Guild deletion, setup deletion, and global or owning-token reset remove
+both active and exhausted controls. Moving the Channel to another Guild or
+reassigning its Guild's owning token invalidates the old control. Legacy faults
+on this new selector also bind the original owner; older selectors keep their
+existing behavior.
 Mode-omitted controls retain their remaining attempts across graceful shutdown
 and restart with a persistent database; shutdown disarms only explicit modes.
 
@@ -1341,11 +1342,12 @@ creation body in the selected Guild, including text, voice, and category
 channels, before native body validation. There is no name, type, or parent
 selector. Serialize scenarios sharing a Bot/Guild, or use separate Guilds.
 Every selected failure creates **no Channel and no `CHANNEL_CREATE`**.
-`rate_limit`, `delay`, and real-socket `disconnect` use the existing bounds,
-expiry, counters, and cancellation semantics below. A delay never resumes
-creation, even after expiry/removal/reset. Retries after exhaustion or removal
-reach normal validation and return native `201` on valid input, persisting a
-Channel and dispatching `CHANNEL_CREATE` once per successful creation.
+`rate_limit`, `delay`, `hold`, and real-socket `disconnect` use the existing
+bounds, expiry, counters, and cancellation semantics below. A delay or hold never
+resumes creation, even after expiry/removal/reset or a hold's release. Retries
+after exhaustion or removal reach normal validation and return native `201` on
+valid input, persisting a Channel and dispatching `CHANNEL_CREATE` once per
+successful creation.
 
 The response reports `guild_id` from the path and `channel_id: null`.
 Consumption evidence remains after failures even though no native state was
@@ -1382,8 +1384,8 @@ the Member and Role need not exist yet, so the control can be prearmed. Query
 strings, wildcards, trailing slashes, and the `query` and `recipient_id` fields
 are rejected with `400`, and `guild_id` is ignored in favor of the path's Guild.
 Like the `PUT` selector, a mode-omitted control is consumed by any authenticated
-caller issuing the exact request, while explicit `rate_limit`, `delay`, and
-`disconnect` modes bind the Guild's owning Bot and use the existing bounds,
+caller issuing the exact request, while explicit `rate_limit`, `delay`, `hold`,
+and `disconnect` modes bind the Guild's owning Bot and use the existing bounds,
 expiry, and outcome counters. One active control per exact method/path is
 allowed (`409` otherwise, including across modes), and it is independent of the
 `PUT` control for the same path.
@@ -1404,8 +1406,8 @@ real HTTP/Gateway sockets.
 ### Ban-appeal selectors
 
 Four selector families cover the error paths of a ban-appeal flow. All of them
-use the existing modes (`rate_limit`, `delay`, `disconnect`, or a legacy HTTP
-error when `mode` is omitted), `times`, TTL, `remaining`/`consumed` counters,
+use the existing modes (`rate_limit`, `delay`, `hold`, `disconnect`, or a legacy
+HTTP error when `mode` is omitted), `times`, TTL, `remaining`/`consumed` counters,
 `outcomes`, `409` conflicts, cancellation, reset cleanup and `query`/`recipient_id`
 rejection (`400`), and every selected failure runs **before** the native route.
 
@@ -1519,7 +1521,7 @@ counter. Configure only the bare path; wildcards, placeholders, query strings,
 trailing slashes, nonnumeric IDs, and IDs longer than 20 digits are rejected.
 Unknown Channels and Channels without a Guild return `404` at arming.
 
-Message edits support the existing explicit `rate_limit`, `delay`, and
+Message edits support the existing explicit `rate_limit`, `delay`, `hold`, and
 `disconnect` modes with the same bounds, TTL, evidence, conflicts, and cleanup
 described below. Explicit modes select only the registered Bot owning the
 Channel's Guild; other tokens do not consume them. Legacy edits with `mode`
@@ -1536,7 +1538,8 @@ or mismatched Channel/Message returns `404`, and invalid edit payloads return
 validation errors. Successful edits update content/embeds/components and emit
 `MESSAGE_UPDATE`. Components follow the replacement and omission semantics
 described in [Message components](#message-components). A cancelled or expired
-in-flight delay still returns its configured error and never resumes the edit.
+in-flight delay or hold still returns its configured error and never resumes the
+edit.
 Control removal, scoped/global reset, setup deletion, Guild deletion, and
 Channel deletion remove edit controls and their retained history.
 `src/rest-message-edit-faults.test.ts` covers the full `buildApp` contract and
@@ -1555,7 +1558,7 @@ Message in the Channel, the list route (`GET /channels/{channelId}/messages`),
 and `PATCH`/`DELETE` of the same Message never consume it. The Message need not
 exist yet; a consumed attempt reads nothing and has no side effects, and after
 exhaustion the route answers normally (including `404` / `10008` for a missing
-Message). It supports every mode above (`rate_limit`, `delay`, `disconnect`), and
+Message). It supports every mode (`rate_limit`, `delay`, `hold`, `disconnect`), and
 the same `409` and cleanup rules apply, and `POST /_test/rest-observations`
 accepts the same selector.
 
@@ -1645,9 +1648,10 @@ callers).
 
 A selected request fails before the native route, authorization and validation
 run, with every supported failure mode (plain `status`/`code`/`message`,
-`rate_limit`, `delay`, `disconnect`), `times`, expiry, inspection counters and
-outcomes as described below. A faulted `PUT` therefore leaves stored commands and
-command permissions untouched, and a `delay` never resumes the write. After
+`rate_limit`, `delay`, `hold`, `disconnect`), `times`, expiry, inspection counters
+and outcomes as described below. A faulted `PUT` therefore leaves stored commands
+and command permissions untouched, and a `delay` or `hold` never resumes the
+write. After
 exhaustion the ordinary route runs again. Guild deletion, setup deletion and
 global or owning-token reset remove active and exhausted controls like the other
 Guild selectors. For example, to fail a user-token permission edit:
@@ -1691,8 +1695,9 @@ Other Bots, nonmatching recipients, and other endpoints run normally without
 consuming this fault. Matching happens before ordinary request validation; an
 unnarrowed selector also matches group-DM requests on this route. A failed attempt
 never creates a private channel or enters the ordinary route. DM message sends
-retain their normal behavior. All existing modes (`rate_limit`, `delay`, and
-`disconnect`) and their bounds, expiry, and inspection semantics apply here too.
+retain their normal behavior. All existing modes (`rate_limit`, `delay`, `hold`,
+and `disconnect`) and their bounds, expiry, and inspection semantics apply here
+too.
 
 Missing/non-numeric `guild_id`, invalid `recipient_id` (including numbers or
 `null`), a `recipient_id` on any other selector, or a `query` on this selector
@@ -1820,7 +1825,7 @@ wildcards or ID coercion. Do not add a `query` or `recipient_id` selector.
 ```
 
 The bare, `/api`, and `/api/v10` native request prefixes all consume this same
-selector. `rate_limit`, `delay`, and `disconnect` follow the explicit-mode
+selector. `rate_limit`, `delay`, `hold`, and `disconnect` follow the explicit-mode
 owning-bot scope below. Mode-omitted HTTP failures retain legacy mutation
 behavior across authenticated tokens. Other methods/channels/guilds do not
 consume it; nonowner tokens bypass explicit controls and run the native route,
@@ -1832,7 +1837,8 @@ exists. Inspection and control removal use the existing REST-fault APIs.
 
 A selected failure leaves the channel, its messages, and connected voice states
 intact. It emits neither `CHANNEL_DELETE` nor voice disconnect events. Delayed
-attempts never enter native deletion, even after cancellation or TTL expiry.
+and held attempts never enter native deletion, even after cancellation, TTL expiry
+or a hold's release.
 After exhaustion/removal/expiry, a new request follows native behavior: it
 deletes the channel and messages, retains disconnected voice states with
 `channel_id: null`, and publishes native `VOICE_STATE_UPDATE` disconnects before
@@ -1842,7 +1848,7 @@ the existing native behavior; this control adds no new category cascade.
 Successful native deletion cascades away **all** controls and retained evidence
 for that channel, including the DELETE control itself (`404` on inspection).
 Assert consumption **before** the successful retry. If a retry deletes the
-channel while a selected delay is still waiting, lifecycle cleanup releases
+channel while a selected delay or hold is still waiting, lifecycle cleanup ends
 that wait with its configured error; it cannot delete or dispatch a second
 time. Reset, guild/setup deletion, ownership invalidation and explicit-mode TTL
 retain the shared cleanup rules below. The control simulates failure before
@@ -1900,7 +1906,7 @@ wait consumes no control.
 **Scope.** Caller rules are those of the other Channel message mutations
 (message sending, editing and deletion): a mode-omitted control is consumed by
 any authenticated caller issuing a matching request, while explicit
-`rate_limit`, `delay` and `disconnect` modes bind to the Bot owning the
+`rate_limit`, `delay`, `hold` and `disconnect` modes bind to the Bot owning the
 Channel's Guild; other tokens do not consume them and follow the ordinary route,
 including its
 [permission checks](#bulk-delete-injected-messages-through-discord-rest).
@@ -1920,7 +1926,8 @@ A selected attempt fails before the route checks permissions, validates or
 deletes anything, so a Bot the route would refuse still receives the configured
 failure. Every listed message, with its embeds, attachment metadata, reactions,
 pins and polls, stays stored, and no `MESSAGE_DELETE_BULK` is queued. A delayed
-attempt never resumes the deletion, even after expiry, cancellation or reset.
+or held attempt never resumes the deletion, even after expiry, cancellation,
+reset or a hold's release.
 Once the control is exhausted, cancelled or expired, requests follow the
 [ordinary route](#bulk-delete-injected-messages-through-discord-rest),
 including its permission checks and validation. `times`, expiry,
@@ -1963,9 +1970,12 @@ it, only the requests listing that message are counted.
 ### Rate limits and transport failures
 
 The same endpoint, selectors, count, conflicts, inspection and deletion API also
-support `mode: "rate_limit"`, `"delay"`, or `"disconnect"`. These explicit modes
+support `mode: "rate_limit"`, `"delay"`, [`"hold"`](#held-attempts-mode-hold), or
+`"disconnect"`. These explicit modes
 capture the guild's owning Bot token for **every** method. Another Bot or Bearer
-caller cannot consume them; reassigned/deleted ownership invalidates them.
+caller cannot consume them, except that the application command and role
+selectors above are also consumed by an OAuth2 Bearer token of the owning Bot's
+application; reassigned/deleted ownership invalidates them.
 Moving a Channel into another Guild through `/_test/setup` also cancels its old
 explicit controls and pending waits immediately after setup commits.
 Legacy mode-omitted mutation controls retain their existing cross-token behavior;
@@ -2024,9 +2034,11 @@ legacy validation rules. A client deadline shorter than `delay_ms` can abort the
 real connection. The abort immediately clears the timer and listener. Further
 attempts proceed normally once the count is consumed, even while earlier
 attempts are still delayed; an exhausted selector can also be rearmed then.
-At most 256 delayed attempts may be live per database. Further selected delays
-consume their count and return their configured error immediately, recording a
-canceled outcome without creating a timer.
+At most 256 delayed or held attempts may be live per database. Further selected
+delays and holds consume their count and return their configured error
+immediately, recording a canceled outcome without creating a timer. So does a
+selected attempt whose control lifetime ends before it can start waiting; it
+counts as neither `delayed` nor `held`.
 
 `mode: "disconnect"` needs no retry/delay fields. It destroys the real Node HTTP
 socket before any response headers; clients see a connection error, not a
@@ -2035,11 +2047,14 @@ instead returns `501` and records a canceled attempt. Use a real server to test
 transport behavior. This mode does not simulate termination after mutation or
 partial response delivery.
 
-**Every mode fails before the ordinary route runs.** Delays always terminate
-with an error or disconnect; they never resume message creation, even after
-client cancellation, control deletion, reset, or scope deletion. No message,
-attachment, file upload, poll or `MESSAGE_CREATE` is produced by a selected
-failed attempt. A retry after exhaustion is a new ordinary request and can
+`mode: "hold"` needs no retry/delay fields either; see
+[Held attempts](#held-attempts-mode-hold).
+
+**Every mode fails before the ordinary route runs.** Delays and holds always
+terminate with an error or disconnect; they never resume message creation, even
+after client cancellation, control deletion, reset, scope deletion, or a hold's
+release. No message, attachment, file upload, poll or `MESSAGE_CREATE` is
+produced by a selected failed attempt. A retry after exhaustion is a new ordinary request and can
 persist and dispatch exactly once. These controls do not depend on channel
 permission enforcement. Pagination page holds remain separate controls; when
 both select a GET, the page hold runs first.
@@ -2048,10 +2063,11 @@ matches `GET /guilds/{id}/members/{id}` runs first and the hold stays armed (see
 [Member read snapshot holds](#member-read-snapshot-holds)).
 
 `timeout_ms` is an integer from 1 to 60000, default 30000, for explicit modes
-only. Its deadline starts at arming and never extends on inspection/consumption.
-Unused counts expire; a pending delay is bounded by the earlier of its delay
-and this deadline. Expiry returns the configured error for a still-connected
-delayed client and records cancellation. Expired controls retain evidence and
+only. Its deadline starts at arming and never extends on inspection, consumption
+or release. Unused counts expire; a pending delay is bounded by the earlier of its
+delay and this deadline, and a held attempt that is not released ends at this
+deadline. Expiry returns the configured error for a still-connected delayed or
+held client and records cancellation. Expired controls retain evidence and
 permit rearming. Null policy values and fields belonging to another mode are
 invalid (`400`). Existing count limits and `404`/`409` errors still apply.
 
@@ -2065,6 +2081,7 @@ Explicit-mode responses add `expires_at` (ISO timestamp), `state`, and `outcomes
   "outcomes": {
     "pending": 0,
     "delayed": 1,
+    "held": 0,
     "responded": 0,
     "cancelled": 0,
     "disconnected": 1
@@ -2073,19 +2090,22 @@ Explicit-mode responses add `expires_at` (ISO timestamp), `state`, and `outcomes
 ```
 
 `consumed` counts selected arrivals. `delayed` counts attempts that entered a
-wait; `pending` counts currently live waits. `responded` counts planned error
-response attempts (not client acknowledgements), `disconnected` counts explicit
+delay and `held` attempts that entered a hold; `pending` counts currently live
+delays and holds. `responded` counts planned error response attempts (not client
+acknowledgements), including released holds, `disconnected` counts explicit
 socket terminations and client aborts during waits, and `cancelled` counts waits
-ended by lifetime/shutdown/capacity cancellation. State is `delaying` while a
-wait is pending, otherwise `expired` after the deadline, `exhausted` when no
-counts remain, or `armed`. Mode-omitted responses keep their legacy shape.
+ended by lifetime/removal/shutdown/capacity cancellation. State is `delaying`
+while a delay is pending or `holding` while at least one attempt is held,
+otherwise `expired` after the deadline, `exhausted` when no counts remain, or
+`armed`. Mode-omitted responses keep their legacy shape.
 Inspection is uncached (`Cache-Control: no-store`) and never consumes a request.
 
 Deletion and reset remove controls and retained evidence as before (`404` on
-later inspection), releasing pending handlers with their configured
+later inspection), ending pending delays and holds with their configured
 error. Invalidation is immediate within one process; another process serving the
 same SQLite file observes it on a bounded 25 ms check while waits are live.
-These unreferenced checks stop when the last wait finishes. Scoped reset preserves other bots' controls and delays. Channel/guild/setup
+These unreferenced checks stop when the last wait finishes. Scoped reset
+preserves other bots' controls, delays and holds. Channel/guild/setup
 deletion cancels only the removed scope. `buildApp().shutdownRestFaults()` cancels
 live waits and disarms explicit controls before HTTP drain; call it alongside
 `shutdownRestPageHolds()` when embedding the app. Production and the real-server
@@ -2095,19 +2115,79 @@ file. Timers/listeners are
 removed on every completion path. Configuration, expiry and counters persist
 in SQLite. Private runtime/process ownership distinguishes live waits on other
 connections from abandoned waits; reopening preserves live evidence and recovers
-abandoned waits as canceled outcomes. Inspection, pruning and capacity
-reservation also reconcile abandoned owners on already-open surviving
-connections, so a crashed process cannot permanently consume delay capacity.
-Controls cannot extend their original
-arming deadline across a restart.
+abandoned waits as canceled outcomes (holds that a release had already counted
+are recorded as responded). Inspection, pruning and capacity reservation also
+reconcile abandoned owners on already-open surviving connections, so a crashed
+process cannot permanently consume live-attempt capacity. A worker thread of the
+same process cannot be observed from another thread, so the abandoned waits of a
+terminated thread are recovered 5 seconds after their control's lifetime ends;
+until then they stay `pending`, and a release before the lifetime ends can still
+count them. Controls cannot extend their original arming deadline across a
+restart.
 
-`src/rest-transport-faults.test.ts` verifies these public contracts with real
-HTTP and WebSocket clients: coherent rate-limit headers, automatic bounded
-retries, native socket errors, client cancellation, concurrency, isolation,
+`src/rest-transport-faults.test.ts` and `src/rest-hold-faults.test.ts` verify
+these public contracts with real HTTP and WebSocket clients: coherent rate-limit
+headers, automatic bounded retries, native socket errors, client cancellation, concurrency, isolation,
 lifetime expiry, reset/deletion/shutdown and recovery, including absence of
 persistence/uploads/Gateway dispatch before failure. The retry client is a small
 HTTP test client; discord-bot's library configuration and handler integration
 remain downstream work.
+
+### Held attempts (`mode: "hold"`)
+
+A `delay` ends on a timer. A **hold** answers when the test releases it, so the
+test can order other work against the failing attempt without a race. (An
+unreleased hold still ends at the control's lifetime or on cancellation, as
+described below.) For example, hold a bot's message deletion and answer it `502` only after the message
+is already gone:
+
+```json
+{
+  "method": "DELETE",
+  "path": "/channels/333333333333333333/messages/1513052391153471489",
+  "mode": "hold",
+  "status": 502,
+  "code": 0,
+  "message": "Bad Gateway",
+  "times": 1,
+  "timeout_ms": 30000
+}
+```
+
+1. Arm the control above, then trigger the bot's deletion.
+2. Poll `GET /_test/rest-faults/:id` until `state` is `holding`
+   (`outcomes.pending: 1`). The request now waits before response headers.
+3. Delete the same message with the same Bot token
+   (`DELETE /api/v10/channels/333333333333333333/messages/1513052391153471489`).
+   The only count is consumed, so this request runs natively: `204` and
+   `MESSAGE_DELETE`.
+4. `POST /_test/rest-faults/:id/release` returns `"released": 1`, and the held
+   attempt answers `502` with `{"message":"Bad Gateway","code":0}`.
+5. The bot's retry runs natively and receives `404` / `10008` (Unknown Message).
+
+Optional `status`/`code`/`message` use the legacy validation rules, with the same
+defaults as `delay` (`504`, code `0`, `"Transport failure"`). `delay_ms`,
+`retry_after` and `global` belong to other modes and return `400`. Selectors,
+owner binding, `times`, `timeout_ms`, `409` conflicts, inspection and cleanup are
+those of the other explicit modes.
+
+- Each selected attempt consumes one count, then waits until
+  [released](#post-_testrest-faultsidrelease--release-held-attempts). A release
+  covers only the attempts held at that moment: while counts remain, later
+  arrivals are held again until another release.
+- A held attempt never runs the native route: nothing is mutated and no Gateway
+  event is sent, whether it ends by release or otherwise.
+- Without a release, the attempt ends at the `timeout_ms` deadline (counted from
+  **arming**). Expiry, control deletion, reset, scope deletion and shutdown end it
+  with the configured error for a still-connected client and record `cancelled`.
+  A client abort records `disconnected`.
+- An exhausted selector can be rearmed while earlier attempts are still held;
+  each control releases only its own attempts.
+- Held attempts and delays share the limit of 256 live attempts per database. A
+  further selected hold consumes its count and returns the configured error
+  immediately, recording `cancelled` without entering a hold.
+- A [REST observation](#post-_testrest-observations--count-exact-rest-requests-without-failing-them)
+  records a held request when it is answered, with its final status.
 
 ## `POST /_test/closed-dms` — Close a human user's DMs to one bot
 
@@ -2241,11 +2321,61 @@ Returns the control object, including `remaining` and `consumed`, or `404` for
 an unknown/cleared control. Assert `consumed === 1` and `remaining === 0` to prove
 a one-shot fault was exercised. Inspection does not consume a fault.
 
+## `POST /_test/rest-faults/:id/release` — Release held attempts
+
+Releases every attempt that this [`hold`](#held-attempts-mode-hold) control holds
+at that moment; each answers the configured error and counts as `responded`. No
+body is needed. Returns `200` with the control object as inspection returns it,
+plus `released`, the number of attempts this call released, or `404`
+(`{"message":"404: Not Found","code":0}`) for an unknown or removed control:
+
+```json
+{
+  "id": "100000000000000099",
+  "method": "DELETE",
+  "path": "/channels/333333333333333333/messages/1513052391153471489",
+  "mode": "hold",
+  "state": "exhausted",
+  "remaining": 0,
+  "consumed": 1,
+  "outcomes": {
+    "pending": 0,
+    "delayed": 0,
+    "held": 1,
+    "responded": 1,
+    "cancelled": 0,
+    "disconnected": 0
+  },
+  "released": 1
+}
+```
+
+(Other configuration fields are omitted here.)
+
+- Releasing does not disarm or remove the control: `remaining` is unchanged, and
+  later arrivals are held until another release. This differs from
+  [page holds](#rest-pagination-page-holds) and
+  [member read holds](#member-read-snapshot-holds), which are one-shot controls
+  that a release disarms.
+- A release with nothing held (including a repeated one, and an expired control),
+  or of a control that is not a `hold` (another mode, or `mode` omitted), is not an
+  error: it returns `200` with `released: 0` and changes nothing. A release never
+  applies to attempts that arrive after it.
+- When another Fauxcord process sharing the database file holds an attempt, it is
+  counted in `released` and answered by that process's 25 ms check, so the
+  returned control may still report it as `pending` (`state: "holding"`). Poll
+  inspection if you need the final counters. The release is already decided:
+  another release does not count that attempt again, and a client abort, expiry,
+  shutdown or crash of the holding process after it still records `responded`.
+- If the control is removed while a release is being answered, the response shows
+  the control as the release found it.
+
 ## `DELETE /_test/rest-faults/:id` — Cancel and remove a control
 
 Returns `204` when removed, or `404` if unknown. Removes both the active failure
-and its history; subsequent requests run normally. Pending transport delays
-finish with their configured error and never enter the ordinary route.
+and its history; subsequent requests run normally. Pending transport delays and
+held attempts finish with their configured error and never enter the ordinary
+route.
 
 ## `POST /_test/rest-observations` — Count exact REST requests without failing them
 
@@ -2327,8 +2457,9 @@ that a rate limit or page hold answers, or that ends in a route error is counted
 with the final HTTP status the response carries. A `disconnect` fault destroys
 the connection, so its entry records the status of the response that was never
 delivered (`204`). A request is recorded when its response is produced, so a
-delayed or held request appears once it finishes. Fauxcord does not count a
-request it rejects for authentication (`401`), since it cannot attribute it.
+delayed or held request (by a REST fault or page hold) appears once it finishes.
+Fauxcord does not count a request it rejects for authentication (`401`), since it
+cannot attribute it.
 
 A request paused by a [page hold](#rest-pagination-page-holds) is counted once,
 not while it is held: after release or timeout its entry carries the final status
@@ -7767,8 +7898,8 @@ not cache a read that raced with `GUILD_MEMBER_UPDATE` / `GUILD_MEMBER_REMOVE`.
 
 It differs from the other controls:
 
-- REST faults in `mode: "delay"` always end with an error, never the native
-  response.
+- REST faults in `mode: "delay"` or `"hold"` always end with an error, never the
+  native response.
 - [Page holds](#rest-pagination-page-holds) select member, ban and message
   history **list** pages and read current fixture data after release; they do not
   snapshot.
