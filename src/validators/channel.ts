@@ -9,6 +9,7 @@ import {
   discordError,
   type DiscordErrorResponse,
 } from '../errors'
+import { isSnowflakeString } from './bulk-delete'
 import { maxLengthError, requiredError, typeError } from './common'
 import type { FieldError, ValidationErrors } from './common'
 
@@ -91,6 +92,7 @@ export const CHANNEL_LIMITS = {
   NAME_MAX: 100,
   TOPIC_MAX: 1024,
   RATE_LIMIT_PER_USER_MAX: 21_600,
+  PERMISSION_OVERWRITES_MAX: 100,
 } as const
 
 /** Channel update (PATCH) payload (unknown fields until validated) */
@@ -102,14 +104,16 @@ export interface ChannelUpdatePayload extends VoiceChannelSettingsPayload {
   nsfw?: unknown
   rate_limit_per_user?: unknown
   position?: unknown
+  permission_overwrites?: unknown
 }
 
 /**
- * Parses a channel body while preserving unquoted integer parent Snowflakes.
- * Node 24's JSON reviver source retains the exact digits, including values
- * above Number.MAX_SAFE_INTEGER, with JSON's nesting, escaping and last-key
- * semantics. Other fields keep their normal JSON types. Decimal/exponent
- * tokens remain numbers and fail category-parent validation.
+ * Parses a channel body while preserving unquoted integer Snowflakes in
+ * `parent_id` and `id` (permission overwrite entries; discord.py sends
+ * integers). Node 24's JSON reviver source retains the exact digits, including
+ * values above Number.MAX_SAFE_INTEGER, with JSON's nesting, escaping and
+ * last-key semantics. Other fields keep their normal JSON types.
+ * Decimal/exponent tokens remain numbers and fail validation.
  * @param rawBody - Original request body
  * @returns Parsed field bag, or an empty object for missing/invalid/non-object JSON
  */
@@ -119,8 +123,8 @@ export function parseChannelBody(rawBody: string): Record<string, unknown> {
     payload = JSON.parse(
       rawBody,
       (key: string, value: unknown, context?: { source: string }) =>
-        key === 'parent_id' &&
         typeof value === 'number' &&
+        (key === 'parent_id' || key === 'id') &&
         context?.source !== undefined &&
         /^\d+$/.test(context.source)
           ? context.source
@@ -455,6 +459,102 @@ export function normalizePermissionOverwrite(
     allow: bitfieldToString(payload.allow),
     deny: bitfieldToString(payload.deny),
   }
+}
+
+/**
+ * Whether a channel type carries its own permission overwrites: categories and
+ * the channel types that can sit in one. Threads inherit their parent's, DMs
+ * have none, and unrecognized types are not treated as guild channels.
+ * @param type - Stored or parsed channel type
+ * @returns true for channel types that accept `permission_overwrites`
+ */
+export function supportsPermissionOverwrites(type: number): boolean {
+  return type === 4 || supportsCategoryParent(type)
+}
+
+/** A permission overwrite in its stored form. */
+export interface NormalizedPermissionOverwrite {
+  id: string
+  type: number
+  allow: string
+  deny: string
+}
+
+/**
+ * Validates one entry of a `permission_overwrites` array: a partial overwrite
+ * object whose `id` is a Snowflake and whose remaining fields follow
+ * `validatePermissionOverwrite`. Like the single-overwrite PUT route, the ID is
+ * not required to name an existing role or member.
+ * @param entry - Untrusted array entry
+ * @returns Field errors for the entry, or null when it is valid
+ */
+function permissionOverwriteEntryErrors(
+  entry: unknown
+): Record<string, unknown> | null {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+    return { _errors: [typeError('object')] }
+  const { id } = entry as { id?: unknown }
+  const errors: ValidationErrors = {
+    ...((id === undefined || id === null) && {
+      id: { _errors: [requiredError()] },
+    }),
+    ...(id !== undefined &&
+      id !== null &&
+      !isSnowflakeString(id) && { id: { _errors: [typeError('snowflake')] } }),
+    ...validatePermissionOverwrite(entry),
+  }
+  return Object.keys(errors).length > 0 ? errors : null
+}
+
+/**
+ * Validates the `permission_overwrites` field of Create Guild Channel and
+ * Modify Channel. Omission and null are valid; otherwise it must be an array
+ * of at most `CHANNEL_LIMITS.PERMISSION_OVERWRITES_MAX` valid entries. Entry
+ * errors are nested under `permission_overwrites.<index>.<field>`.
+ * @param value - Untrusted field value
+ * @returns Validation error map (empty when valid)
+ */
+export function validatePermissionOverwrites(
+  value: unknown
+): Record<string, unknown> {
+  if (value === undefined || value === null) return {}
+  if (!Array.isArray(value))
+    return { permission_overwrites: { _errors: [typeError('array')] } }
+  if (value.length > CHANNEL_LIMITS.PERMISSION_OVERWRITES_MAX)
+    return {
+      permission_overwrites: {
+        _errors: [maxLengthError(CHANNEL_LIMITS.PERMISSION_OVERWRITES_MAX)],
+      },
+    }
+  const entries = value.flatMap((entry: unknown, index) => {
+    const errors = permissionOverwriteEntryErrors(entry)
+    return errors ? [[String(index), errors] as const] : []
+  })
+  return entries.length > 0
+    ? { permission_overwrites: Object.fromEntries(entries) }
+    : {}
+}
+
+/**
+ * Normalizes a `permission_overwrites` value that passed
+ * `validatePermissionOverwrites` into stored form. A repeated ID keeps its
+ * last entry, as consecutive PUT overwrite requests would.
+ * @param value - Validated field value; null means no overwrites
+ * @returns One normalized overwrite per distinct ID
+ */
+export function normalizePermissionOverwrites(
+  value: unknown
+): NormalizedPermissionOverwrite[] {
+  const entries = Array.isArray(value)
+    ? (value as (PermissionOverwritePayload & { id: string })[])
+    : []
+  const byId = new Map(
+    entries.map((entry) => [
+      entry.id,
+      { id: entry.id, ...normalizePermissionOverwrite(entry) },
+    ])
+  )
+  return byId.values().toArray()
 }
 
 /** Voice channel status limit (from the Discord spec) */

@@ -1299,13 +1299,13 @@ and restart with a persistent database; shutdown disarms only explicit modes.
 
 After exhaustion/removal/expiry, the native route and validation run normally.
 Native PATCH updates supported name/topic/NSFW/position/slowmode and voice
-fields, plus validated category parents under the
+fields, [permission overwrites](#set-overwrites-on-channel-create-and-modify),
+plus validated category parents under the
 [native parent contract](#native-category-parents). Omitted parents are preserved,
 `null` clears them, and valid same-guild category moves persist. Invalid parents
 return native `400/50035` without mutation or dispatch. Selected faults run
 before this validation, including for invalid parent bodies; after exhaustion,
-the same invalid request receives its native field error. Permission-overwrite
-edits remain unsupported on PATCH and use the separate overwrite endpoints.
+the same invalid request receives its native field error.
 Use ordinary native calls for success-path assertions and inspect the retained
 control before reset/deletion clears its evidence. `src/rest-channel-edit-faults.test.ts`
 covers assembled routes plus real HTTP disconnects and Gateway dispatch barriers.
@@ -7162,6 +7162,61 @@ Emulator limitations: these overwrite endpoints do not enforce `MANAGE_ROLES`
 or channel visibility. Their REST authentication permits access across guild setups;
 Gateway delivery follows the guild's registered bot rather than the request's
 bot token. Permission overwrite dispatches apply to guild channels.
+
+### Set overwrites on channel create and modify
+
+[`POST /guilds/{guild.id}/channels`](https://docs.discord.com/developers/resources/guild#create-guild-channel)
+and
+[`PATCH /channels/{channel.id}`](https://docs.discord.com/developers/resources/channel#modify-channel)
+accept `permission_overwrites`, an array of partial
+[overwrite objects](https://docs.discord.com/developers/resources/channel#overwrite-object)
+(also under `/api` and the bare prefix). For example, a member-counter voice
+channel that allows `VIEW_CHANNEL` and denies `CONNECT` to `@everyone` (the
+guild owner and administrators, including the default setup bot, bypass the
+deny):
+
+```bash
+curl -X POST http://localhost:3000/api/v10/guilds/222222222222222222/channels \
+  -H 'Authorization: Bot testtoken' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Members: 5","type":2,"permission_overwrites":[{"id":"222222222222222222","type":0,"allow":"1024","deny":"1048576"}]}'
+```
+
+| Request | Effect on the channel's overwrites |
+| ------- | ---------------------------------- |
+| Create without the field, with `null` or with `[]` | none |
+| Create with entries | those entries |
+| Modify without the field | unchanged |
+| Modify with entries | the **whole set** is replaced; entries not listed are removed |
+| Modify with `[]` or `null` | all removed |
+
+Each entry needs `id` (a Snowflake, as a string or an unquoted integer, kept
+exact) and `type` (`0` role, `1` member). `allow` and `deny` are permission bit
+sets given as decimal strings or as JSON integers from `0` to
+`9007199254740991` (send larger values as strings); omitted or `null` means
+`"0"`.
+Entries follow the same rules as the PUT route above: the ID is **not** required
+to name an existing role or member, and a repeated ID keeps its **last** entry,
+as consecutive PUTs would. Discord documents neither case. It also marks the
+whole field nullable on Modify Channel without saying what `null` does; clearing
+all overwrites is Fauxcord's interpretation. All three are mock contracts.
+
+The new overwrites are stored atomically with the rest of the request and are
+used by every permission check that reads channel overwrites. The response and
+the request's single `CHANNEL_CREATE` or `CHANNEL_UPDATE` carry them; these two
+events are routed like other channel creates and edits. The field applies to
+text (`0`), voice (`2`), category (`4`), announcement (`5`), stage (`13`), forum
+(`15`) and media (`16`) channels; threads, DM and group DM channels and other
+types ignore it.
+
+An invalid value returns `400`, code `50035`, `Invalid Form Body`, changes
+nothing and dispatches nothing. Entry errors are nested as
+`errors.permission_overwrites.<index>.<field>._errors`; a non-object entry
+reports `errors.permission_overwrites.<index>._errors`, and a non-array value or
+more than 100 entries reports `errors.permission_overwrites._errors`. Like the
+PUT route, neither request enforces `MANAGE_ROLES` or `MANAGE_CHANNELS`. REST
+faults, holds and observations select these two requests as before; a faulted
+request creates and changes nothing.
 
 ## Exercise actual message-send permissions
 

@@ -145,6 +145,21 @@ describe('guild channel creation REST faults through buildApp', () => {
     }
   )
 
+  it('persists no channel or overwrite for a faulted create with overwrites', async () => {
+    await arm()
+    const overwrites = [{ id: guild, type: 0, allow: '1024', deny: '1048576' }]
+    const body = { ...payload, permission_overwrites: overwrites }
+    expect(await status(path, 'POST', body)).toBe(403)
+    expectNoCreation()
+    expect(db.prepare('SELECT id FROM channel_overwrites').all()).toEqual([])
+    const retry = await request(path, 'POST', body)
+    expect(retry.status).toBe(201)
+    await expect(retry.json()).resolves.toMatchObject({
+      permission_overwrites: overwrites,
+    })
+    expect(creations).toBe(1)
+  })
+
   it('isolates methods, exact paths, guilds, and registered Bot tokens', async () => {
     const fault = await arm()
     expect(await status(path, 'POST', payload, 'Bot unknown')).toBe(401)

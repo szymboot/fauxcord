@@ -78,6 +78,8 @@ export interface ChannelCreatePayload {
   nsfw?: boolean
   parent_id?: unknown
   position?: number | null
+  /** Validated by validatePermissionOverwrites. */
+  permission_overwrites?: unknown
   /** Voice/stage settings; validated by validateVoiceChannelSettings. */
   bitrate?: unknown
   user_limit?: unknown
