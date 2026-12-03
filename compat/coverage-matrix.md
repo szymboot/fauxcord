@@ -128,6 +128,16 @@ surfaced.
 | DPP | ❌ hardcoded transport | ⛔ blocked | No verifier; `cpp-dpp/README.md` |
 | Sleepy Discord | ❌ hardcoded host/scheme | ⛔ blocked | No verifier; `cpp-sleepy/README.md` |
 
+### Channel create and modify: `permission_overwrites`
+
+The `POST /guilds/{guild_id}/channels` and `PATCH /channels/{channel_id}` cells
+record that each library reaches the route; they are not evidence for the
+`permission_overwrites` field (the discordgo verifier, for example, creates a
+plain text channel and edits only the name). That behaviour is covered by
+Fauxcord's own REST and Gateway tests:
+`src/routes/channel-create-modify-overwrites.test.ts` and
+`src/gateway/channel-permissions-dispatch.test.ts`.
+
 ### discord.js / Oceanic verifier triage
 
 All 28 originally-reported `❌→lib` findings in both `js-discordjs/verify.mjs`

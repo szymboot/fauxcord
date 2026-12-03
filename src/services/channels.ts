@@ -21,6 +21,7 @@ import { gatewayBus, type GatewayBusEvents } from '../gateway/bus'
 import {
   defaultUserLimit,
   supportsCategoryParent,
+  supportsPermissionOverwrites,
   VOICE_CHANNEL_LIMITS,
   type VoiceChannelSettings,
 } from '../validators/channel'
@@ -450,6 +451,28 @@ export function deleteChannelOverwrite(
 }
 
 /**
+ * Replaces a channel's entire overwrite set. Call inside a transaction; the
+ * caller publishes the resulting channel event.
+ * @param db - Database
+ * @param channelId - Channel ID
+ * @param overwrites - New overwrites, with distinct IDs
+ */
+function replaceChannelOverwrites(
+  db: Database,
+  channelId: string,
+  overwrites: ChannelOverwriteObject[]
+): void {
+  db.prepare('DELETE FROM channel_overwrites WHERE channel_id = ?').run(
+    channelId
+  )
+  const insert = db.prepare(
+    'INSERT INTO channel_overwrites (channel_id, id, type, allow, deny) VALUES (?, ?, ?, ?, ?)'
+  )
+  for (const { id, type, allow, deny } of overwrites)
+    insert.run(channelId, id, type, allow, deny)
+}
+
+/**
  * Sets a voice/stage channel's status text.
  * @param db - Database
  * @param channelId - Channel ID
@@ -510,25 +533,24 @@ export interface ChannelUpdatePayload extends VoiceChannelSettings {
   nsfw?: boolean
   rate_limit_per_user?: number
   position?: number
+  /** Replaces the whole overwrite set; omitted preserves it. */
+  permission_overwrites?: ChannelOverwriteObject[]
 }
 
 /**
- * Updates channel information.
- * @param db - Database
- * @param channelId - Channel ID
+ * Resolves what an update writes to a channel of the stored type: parent, voice
+ * settings and overwrites apply only to channels that support them.
+ * @param current - Stored channel
  * @param payload - Update payload
- * @returns Updated channel object, or null if it does not exist
+ * @returns Column updates and, when they are replaced, the new overwrites
  */
-export function updateChannel(
-  db: Database,
-  channelId: string,
+function planChannelUpdate(
+  current: ChannelRow,
   payload: ChannelUpdatePayload
-): ChannelObject | null {
-  const current = db
-    .prepare('SELECT * FROM channels WHERE id = ?')
-    .get(channelId) as ChannelRow | undefined
-  if (!current) return null
-
+): {
+  updates: Record<string, unknown>
+  overwrites: ChannelOverwriteObject[] | undefined
+} {
   const updates: Record<string, unknown> = {
     ...(payload.name !== undefined && { name: payload.name }),
     ...(payload.topic !== undefined && { topic: payload.topic }),
@@ -543,21 +565,60 @@ export function updateChannel(
     ...(isVoiceCapableChannelType(current.type) &&
       voiceSettingColumns(payload)),
   }
+  const overwrites =
+    current.guild_id !== null && supportsPermissionOverwrites(current.type)
+      ? payload.permission_overwrites
+      : undefined
+  return { updates, overwrites }
+}
 
-  if (Object.keys(updates).length > 0) {
-    const setClauses = Object.keys(updates)
-      .map((k) => `${k} = ?`)
-      .join(', ')
-    db.prepare(`UPDATE channels SET ${setClauses} WHERE id = ?`).run(
-      ...Object.values(updates),
-      channelId
-    )
-  }
+/**
+ * Updates channel information. The stored channel is read, field changes and an
+ * overwrite replacement are persisted, and the result is read back in one
+ * transaction. A request that writes takes the write lock up front, so
+ * type-dependent fields are applied only if the channel still supports them,
+ * even with other database writers; a request with nothing to apply only reads.
+ * One `CHANNEL_UPDATE` is published after commit.
+ * @param db - Database
+ * @param channelId - Channel ID
+ * @param payload - Update payload
+ * @returns Updated channel object, or null if it does not exist
+ */
+export function updateChannel(
+  db: Database,
+  channelId: string,
+  payload: ChannelUpdatePayload
+): ChannelObject | null {
+  const select = db.prepare('SELECT * FROM channels WHERE id = ?')
+  const preview = select.get(channelId) as ChannelRow | undefined
+  if (!preview) return null
 
-  const updated = db
-    .prepare('SELECT * FROM channels WHERE id = ?')
-    .get(channelId) as ChannelRow
-  const result = toChannelObject(updated, getChannelOverwrites(db, updated.id))
+  const apply = db.transaction((): ChannelObject | null => {
+    const current = select.get(channelId) as ChannelRow | undefined
+    if (!current) return null
+
+    const { updates, overwrites } = planChannelUpdate(current, payload)
+    if (Object.keys(updates).length > 0) {
+      const setClauses = Object.keys(updates)
+        .map((k) => `${k} = ?`)
+        .join(', ')
+      db.prepare(`UPDATE channels SET ${setClauses} WHERE id = ?`).run(
+        ...Object.values(updates),
+        channelId
+      )
+    }
+    if (overwrites !== undefined)
+      replaceChannelOverwrites(db, channelId, overwrites)
+
+    const updated = select.get(channelId) as ChannelRow
+    return toChannelObject(updated, getChannelOverwrites(db, updated.id))
+  })
+
+  const planned = planChannelUpdate(preview, payload)
+  const writes =
+    Object.keys(planned.updates).length > 0 || planned.overwrites !== undefined
+  const result = writes ? apply.immediate() : apply.deferred()
+  if (!result) return null
 
   gatewayBus.emit('channel.update', {
     channel: result as unknown as Record<string, unknown>,
@@ -686,10 +747,12 @@ export interface GuildChannelCreateParams extends VoiceChannelSettings {
   nsfw?: boolean
   parentId?: string | null
   position: number
+  /** Initial overwrites with distinct IDs; ignored for unsupported types. */
+  permissionOverwrites?: ChannelOverwriteObject[]
 }
 
 /**
- * Creates a channel within a guild.
+ * Creates a channel within a guild, atomically with its initial overwrites.
  * @param db - Database
  * @param params - Channel creation parameters
  * @returns Created channel object
@@ -701,30 +764,32 @@ export function createGuildChannel(
   const channelId = generateSnowflake()
   const type = params.type ?? 0
   const voice = isVoiceCapableChannelType(type)
-  db.prepare(
-    `INSERT INTO channels (id, guild_id, name, type, topic, nsfw, position, parent_id,
-       bitrate, user_limit, rtc_region, video_quality_mode)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    channelId,
-    params.guildId,
-    params.name,
-    type,
-    params.topic ?? null,
-    params.nsfw ? 1 : 0,
-    params.position,
-    params.parentId ?? null,
-    voice ? (params.bitrate ?? null) : null,
-    voice ? (params.user_limit ?? null) : null,
-    voice ? (params.rtc_region ?? null) : null,
-    voice ? (params.video_quality_mode ?? null) : null
-  )
-
-  const row = db
-    .prepare('SELECT * FROM channels WHERE id = ?')
-    .get(channelId) as ChannelRow
-  // A newly created channel never has permission overwrites yet.
-  const result = toChannelObject(row, [])
+  const result = runInTransaction(db, () => {
+    db.prepare(
+      `INSERT INTO channels (id, guild_id, name, type, topic, nsfw, position, parent_id,
+         bitrate, user_limit, rtc_region, video_quality_mode)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      channelId,
+      params.guildId,
+      params.name,
+      type,
+      params.topic ?? null,
+      params.nsfw ? 1 : 0,
+      params.position,
+      params.parentId ?? null,
+      voice ? (params.bitrate ?? null) : null,
+      voice ? (params.user_limit ?? null) : null,
+      voice ? (params.rtc_region ?? null) : null,
+      voice ? (params.video_quality_mode ?? null) : null
+    )
+    if (supportsPermissionOverwrites(type))
+      replaceChannelOverwrites(db, channelId, params.permissionOverwrites ?? [])
+    const row = db
+      .prepare('SELECT * FROM channels WHERE id = ?')
+      .get(channelId) as ChannelRow
+    return toChannelObject(row, getChannelOverwrites(db, channelId))
+  })
 
   gatewayBus.emit('channel.create', {
     channel: result as unknown as Record<string, unknown>,

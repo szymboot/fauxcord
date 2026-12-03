@@ -186,6 +186,58 @@ describe('permission overwrite CHANNEL_UPDATE delivery', () => {
     }
   )
 
+  it('delivers overwrites from native channel create and modify', async () => {
+    const server = await createTestGatewayServer()
+    servers.push(server)
+    const token = seedBot(server.db)
+    const guildId = seedGuild(server.db, token)
+    const client = await connectClient(
+      server.url,
+      token,
+      GatewayIntentBits.Guilds,
+      [guildId],
+      sockets
+    )
+    const httpUrl = server.url.replace('ws://', 'http://')
+    /** Sends a native channel mutation and returns the channel it answers. */
+    const send = async (path: string, method: string, body: unknown) => {
+      const response = await fetch(`${httpUrl}/api/v10${path}`, {
+        method,
+        headers: { Authorization: token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      expect(response.ok).toBe(true)
+      return (await response.json()) as { id: string }
+    }
+    const locked = { id: guildId, type: 0, allow: '1024', deny: '1048576' }
+    const created = await send(`/guilds/${guildId}/channels`, 'POST', {
+      name: 'members: 1',
+      type: 2,
+      permission_overwrites: [locked],
+    })
+    expect(created).toMatchObject({ permission_overwrites: [locked] })
+    expect(await client.next()).toMatchObject({
+      t: 'CHANNEL_CREATE',
+      s: ++client.sequence,
+      d: created,
+    })
+    const member = { id: '444444444444444444', type: 1, allow: '8', deny: '0' }
+    const updated = await send(`/channels/${created.id}`, 'PATCH', {
+      name: 'members: 2',
+      permission_overwrites: [member],
+    })
+    expect(updated).toMatchObject({
+      name: 'members: 2',
+      permission_overwrites: [member],
+    })
+    expect(await client.next()).toMatchObject({
+      t: 'CHANNEL_UPDATE',
+      s: ++client.sequence,
+      d: updated,
+    })
+    await expectNoDispatch(client)
+  })
+
   it('isolates guild owners, intents and app databases even when identifiers match', async () => {
     const server = await createTestGatewayServer()
     const otherServer = await createTestGatewayServer()

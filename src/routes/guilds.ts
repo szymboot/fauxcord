@@ -25,13 +25,16 @@ import { listVoiceRegions } from '../services/catalog'
 import {
   bitrateTooHigh,
   isStageBitrateTooHigh,
+  normalizePermissionOverwrites,
   normalizeVoiceChannelSettings,
   parseChannelType,
   parseChannelBody,
   pickVoiceChannelSettings,
   validateVoiceChannelSettings,
   validateChannelParent,
+  validatePermissionOverwrites,
   supportsCategoryParent,
+  supportsPermissionOverwrites,
 } from '../validators/channel'
 import { getGuildWebhooks } from '../services/webhooks'
 import {
@@ -182,12 +185,15 @@ export function createGuildRoutes(
     const type = parsedType.type ?? 0
     // Discord applies voice settings to voice and stage channels only.
     const voice = isVoiceCapableChannelType(type)
+    const overwritable = supportsPermissionOverwrites(type)
     const errors = {
       ...validateChannelCreate(payload),
       ...parsedType.errors,
       ...validateChannelParent(payload.parent_id, type, (parentId) =>
         isValidCategoryParent(db, guildId, parentId)
       ),
+      ...(overwritable &&
+        validatePermissionOverwrites(payload.permission_overwrites)),
       ...(voice &&
         validateVoiceChannelSettings(
           payload,
@@ -216,6 +222,9 @@ export function createGuildRoutes(
           ? payload.parent_id
           : null,
       position: payload.position ?? channels.length,
+      permissionOverwrites: overwritable
+        ? normalizePermissionOverwrites(payload.permission_overwrites)
+        : [],
     })
 
     return c.json(newChannel, 201)

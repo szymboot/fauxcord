@@ -148,6 +148,25 @@ describe('exact guild channel-edit REST faults', () => {
     }
   )
 
+  it('keeps existing overwrites for a faulted replacement', async () => {
+    db.prepare(
+      "INSERT INTO channel_overwrites (channel_id, id, type, allow, deny) VALUES (?, ?, 0, '1024', '0')"
+    ).run(channel, guild)
+    /** Reads the persisted overwrite rows. */
+    const overwrites = () =>
+      db.prepare('SELECT id, type, allow, deny FROM channel_overwrites').all()
+    const before = { channel: snapshot(), overwrites: overwrites() }
+    await arm()
+    const replacement = [{ id: guild, type: 0, allow: '0', deny: '1048576' }]
+    const body = { ...edit, permission_overwrites: replacement }
+    expect(await status(route, 'PATCH', body)).toBe(403)
+    expect({ channel: snapshot(), overwrites: overwrites() }).toEqual(before)
+    expect(updates).not.toHaveBeenCalled()
+    expect(await status(route, 'PATCH', body)).toBe(200)
+    expect(overwrites()).toEqual(replacement)
+    expect(updates).toHaveBeenCalledTimes(1)
+  })
+
   it('isolates exact method, path, guild and registered owner token', async () => {
     const fault = await arm({ times: 2 })
     const sibling = seedChannel(db, guild, '1513052391153471490')

@@ -21,13 +21,16 @@ import { getThread } from '../services/threads'
 import {
   bitrateTooHigh,
   isStageBitrateTooHigh,
+  normalizePermissionOverwrites,
   normalizeVoiceChannelSettings,
   parseChannelType,
   parseChannelBody,
   pickVoiceChannelSettings,
+  supportsPermissionOverwrites,
   validateChannelTypeChange,
   validateChannelUpdate,
   validateChannelParent,
+  validatePermissionOverwrites,
   validateVoiceChannelSettings,
   type ChannelUpdatePayload,
 } from '../validators/channel'
@@ -90,6 +93,11 @@ export function createChannelRoutes(
           .get(current.guild_id) as { premium_tier: number } | undefined)
       : undefined
     const currentGuildId = current?.guild_id
+    // Ignored for threads, DM channels and unrecognized types.
+    const overwritable =
+      Boolean(currentGuildId) &&
+      current !== null &&
+      supportsPermissionOverwrites(current.type)
     const parsedType = parseChannelType(payload.type)
     const errors = {
       ...validateChannelUpdate(payload),
@@ -100,6 +108,8 @@ export function createChannelRoutes(
         validateChannelParent(payload.parent_id, current.type, (parentId) =>
           isValidCategoryParent(db, currentGuildId, parentId)
         )),
+      ...(overwritable &&
+        validatePermissionOverwrites(payload.permission_overwrites)),
       ...(voice &&
         validateVoiceChannelSettings(
           payload,
@@ -124,6 +134,11 @@ export function createChannelRoutes(
             pickVoiceChannelSettings(payload),
             current.type
           )),
+        // Omission preserves the overwrites; an array or null replaces them.
+        permission_overwrites:
+          overwritable && payload.permission_overwrites !== undefined
+            ? normalizePermissionOverwrites(payload.permission_overwrites)
+            : undefined,
       }),
       DiscordErrorCode.UNKNOWN_CHANNEL,
       'Unknown Channel'
