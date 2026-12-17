@@ -14,6 +14,26 @@ export interface FieldError {
 export type ValidationErrors = Record<string, { _errors: FieldError[] }>
 
 /**
+ * Parses JSON with every number replaced by its source text, so unquoted
+ * Snowflakes keep all digits. Node 24's JSON reviver source preserves the
+ * tokens while JSON.parse validates the complete syntax, structure, escaping
+ * and duplicate-key semantics.
+ * @param rawJson - JSON source text
+ * @returns Parsed value, or undefined for invalid JSON
+ */
+export function parseJsonNumbersAsText(rawJson: string): unknown {
+  try {
+    return JSON.parse(
+      rawJson,
+      (_key: string, value: unknown, context?: { source: string }) =>
+        typeof value === 'number' ? context?.source : value
+    ) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Generates a string max-length validation error.
  * @param maxLength - Maximum length
  * @returns Field error object

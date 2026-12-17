@@ -28,6 +28,22 @@ function migrateMessageComponents(db: Database): void {
 }
 
 /**
+ * Adds resolved role mentions to databases created before they were stored.
+ * Older messages keep the empty list they were always returned with.
+ * @param db - Database instance
+ */
+function migrateMessageMentionRoles(db: Database): void {
+  const columns = db.prepare('PRAGMA table_info(messages)').all() as {
+    name: string
+  }[]
+  if (columns.every((column) => column.name !== 'mention_roles')) {
+    db.exec(
+      "ALTER TABLE messages ADD COLUMN mention_roles TEXT NOT NULL DEFAULT '[]'"
+    )
+  }
+}
+
+/**
  * Re-derives the creation time of stored messages whose ID is a valid
  * Snowflake, for databases written before `created_at` came from the ID. Other
  * messages keep their value, and consistent rows are not rewritten.
@@ -764,6 +780,7 @@ export function initializeDatabase(dbPath: string): Database {
       components            TEXT NOT NULL DEFAULT '[]',
       tts                   INTEGER NOT NULL DEFAULT 0,
       mention_everyone      INTEGER NOT NULL DEFAULT 0,
+      mention_roles         TEXT NOT NULL DEFAULT '[]',
       pinned                INTEGER NOT NULL DEFAULT 0,
       type                  INTEGER NOT NULL DEFAULT 0,
       flags                 INTEGER NOT NULL DEFAULT 0,
@@ -1370,6 +1387,7 @@ export function initializeDatabase(dbPath: string): Database {
   `)
 
   migrateMessageComponents(db)
+  migrateMessageMentionRoles(db)
   migrateMessageCreatedAt(db)
   migrateUserGlobalName(db)
   migrateEmojiAnimated(db)

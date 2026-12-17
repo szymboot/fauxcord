@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { getGuildMember, updateGuildMember } from './services/guild-members'
+import { createMessage, getMessage } from './services/messages'
 import { isInteractionTokenExpired } from './services/interactions'
 import { findInteractionCallbackDeadlineAt } from './services/interaction-callback-deadlines'
 import { prepareMemberDateFixture } from './services/test-control'
@@ -732,6 +733,50 @@ describe('initializeDatabase', () => {
         expect(columnNames).toContain(column)
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('migrates legacy messages to no role mentions and keeps later ones on reopening', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'fauxcord-db-'))
+    const dbPath = path.join(dir, 'legacy.db')
+    try {
+      db = initializeDatabase(dbPath)
+      const token = testHelpers.seedBot(db)
+      const guild = testHelpers.seedGuild(db, token)
+      const channel = testHelpers.seedChannel(db, guild)
+      const { user_id: author } = db
+        .prepare('SELECT user_id FROM bots WHERE token = ?')
+        .get(token) as { user_id: string }
+      const oldId = testHelpers.seedMessage(db, channel, author, token, '<@&1>')
+      db.exec('ALTER TABLE messages DROP COLUMN mention_roles')
+      db.close()
+
+      db = initializeDatabase(dbPath)
+      expect(getMessage(db, oldId, '')).toMatchObject({
+        content: '<@&1>',
+        mention_roles: [],
+      })
+      const newId = '1513052391153471489'
+      createMessage(
+        db,
+        {
+          messageId: newId,
+          channelId: channel,
+          authorId: author,
+          authorToken: token,
+          content: '<@&1>',
+          mentionRoles: ['1'],
+        },
+        ''
+      )
+      db.close()
+
+      db = initializeDatabase(dbPath)
+      expect(getMessage(db, oldId, '')?.mention_roles).toEqual([])
+      expect(getMessage(db, newId, '')?.mention_roles).toEqual(['1'])
+    } finally {
+      db.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })

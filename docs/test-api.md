@@ -2607,6 +2607,89 @@ cannot share a character budget.
 
 ---
 
+## Role mentions
+
+A bot message sent with `POST /channels/:channelId/messages` (JSON or multipart)
+gets its `mention_roles` from its `content` and the request's
+`allowed_mentions`. A test can therefore tell a message that pings a role from
+one that only shows the role mention:
+
+```bash
+curl -X POST http://localhost:3000/channels/333333333333333333/messages \
+  -H "Authorization: Bot mytoken" \
+  -H "Content-Type: application/json" \
+  -d '{"content": "<@&777777777777777777> news", "allowed_mentions": {"parse": []}}'
+# => "content": "<@&777777777777777777> news", "mention_roles": []
+```
+
+For content that mentions roles A and B:
+
+| `allowed_mentions`                                                 | `mention_roles` |
+| ------------------------------------------------------------------ | --------------- |
+| absent or `null`                                                   | A, B            |
+| `{"parse": ["roles"]}`                                             | A, B            |
+| `{"roles": ["A"]}`, with any `parse` that lacks `"roles"`, or none | A               |
+| `{}`, `{"parse": []}`, `{"parse": ["users"]}`, `{"roles": []}`     | empty           |
+
+- Only existing roles of the channel's guild count, each once. DMs have none.
+- Only `content` counts, not embeds or components. Mentions inside inline code
+  do not count.
+- The order of `mention_roles` is unspecified. Compare it as a set.
+- Role IDs in `allowed_mentions.roles` may be strings or JSON integers
+  (discord.py sends integers); integers keep all their digits.
+
+**Edits.** `PATCH /channels/:channelId/messages/:messageId` recomputes
+`mention_roles` when the request has `content`, from the new content and the
+`allowed_mentions` of that same request. Without `allowed_mentions` such an edit
+allows every role again, even if the message was sent with `{"parse": []}`.
+Edits without `content` (only embeds, components or `allowed_mentions`) keep the
+stored value.
+
+**Where it appears.** The result is stored with the message, so create and edit
+responses, single-message and history reads, both pin APIs, Gateway
+`MESSAGE_CREATE` / `MESSAGE_UPDATE` and `GET /_test/messages/:channelId` agree.
+Deleting a role does not change it. Messages stored by an older Fauxcord version
+keep an empty list until their content is edited.
+
+**Errors.** Both return `400` / `50035` (`Invalid Form Body`) without storing or
+dispatching anything. Unlike the dotted paths of other Fauxcord validators,
+`errors` is nested here, as on Discord:
+
+| Request                                | Location in `errors`                  | Error code                                 |
+| -------------------------------------- | ------------------------------------- | ------------------------------------------ |
+| `{"parse": ["roles"], "roles": ["A"]}` | `allowed_mentions._errors[0]`         | `MESSAGE_ALLOWED_MENTIONS_PARSE_EXCLUSIVE` |
+| `{"parse": ["x"]}`                     | `allowed_mentions.parse.0._errors[0]` | `ENUM_TYPE_COERCE`                         |
+
+**Boundaries.** The behavior above was measured on Discord with a privileged
+bot, except for these points:
+
+- Permissions are not modeled. A role counts whether or not it is `mentionable`
+  and whether or not the bot has `MENTION_EVERYONE`. What Discord does for a bot
+  without that permission was not measured.
+- `mentions`, `mention_everyone` and `replied_user` are not modeled. `mentions`
+  stays empty, `mention_everyone` stays `false`, and `allowed_mentions.users`
+  and `replied_user` are not validated. The `@everyone` role never appears in
+  `mention_roles`.
+- Webhook messages, interaction responses and followups, and
+  [injected human messages](#post-_testchannelschannelidmessages--inject-a-message-from-a-specific-user)
+  keep `mention_roles` empty, also when they are edited. Their Discord defaults
+  were not measured.
+- Fenced code blocks and multi-backtick code are treated like inline code, which
+  was not measured. Other Markdown, such as backslash escapes, is not
+  interpreted.
+- A `roles` without IDs (`[]`, `null` or `[null]`) next to `"parse": ["roles"]`
+  is accepted and ignored, following Discord's documentation for `users`. This
+  was not measured.
+- `null` entries in `parse` and `roles` are ignored, as the Discord OpenAPI spec
+  allows them. Any other `parse` entry that is not a known type, including a
+  non-string such as `true`, returns `ENUM_TYPE_COERCE`. An `allowed_mentions`
+  that is not an object, a `parse` or `roles` that is not an array, and a
+  malformed role ID return `400` / `50035` with Fauxcord's own
+  `BASE_TYPE_BAD_TYPE` error. Only the `ENUM_TYPE_COERCE` error for an unknown
+  string was measured.
+
+---
+
 ## Message components
 
 Fauxcord persists classic action rows of buttons on messages. For example,
@@ -2722,7 +2805,8 @@ If `author_token` is an empty string, the message was injected via
 `timestamp` is the same value that Discord API reads return, and `created_at`
 is that instant as a zone-less UTC datetime (see
 [Message timestamps](#message-timestamps)).
-Every inspected message includes `components` (an empty array when absent).
+Every inspected message includes `components` (an empty array when absent) and
+the stored `mention_roles` (see [Role mentions](#role-mentions)).
 Messages with stickers also include `sticker_items`, with the same catalog-derived
 `id`, `name`, and `format_type` as ordinary message reads. The field is omitted
 when there are no stickers.

@@ -25,6 +25,7 @@ describe('toMessageObject', () => {
     components: '[]',
     tts: 0,
     mention_everyone: 0,
+    mention_roles: '[]',
     pinned: 0,
     type: 0,
     flags: 0,

@@ -49,6 +49,7 @@ type _MessageCompatGuard =
     | 'edited_timestamp'
     | 'tts'
     | 'mention_everyone'
+    | 'mention_roles'
     | 'pinned'
   > extends Pick<
     MessageObject,
@@ -59,6 +60,7 @@ type _MessageCompatGuard =
     | 'edited_timestamp'
     | 'tts'
     | 'mention_everyone'
+    | 'mention_roles'
     | 'pinned'
   >
     ? true
@@ -74,6 +76,8 @@ export interface MessageRow {
   components: string
   tts: number
   mention_everyone: number
+  /** JSON array of mentioned role IDs */
+  mention_roles: string
   pinned: number
   type: number
   flags: number
@@ -176,7 +180,8 @@ export interface MessageObject {
   tts: boolean
   mention_everyone: boolean
   mentions: never[]
-  mention_roles: never[]
+  /** Roles mentioned when the content was last written (order unspecified) */
+  mention_roles: string[]
   attachments: AttachmentObject[]
   embeds: unknown[]
   /** Catalog-derived sticker snapshots, omitted when the message has none. */
@@ -269,7 +274,7 @@ export function toMessageObject(
     tts: row.tts === 1,
     mention_everyone: row.mention_everyone === 1,
     mentions: [],
-    mention_roles: [],
+    mention_roles: JSON.parse(row.mention_roles) as string[],
     attachments: attachments.map((a) => ({
       id: a.id,
       filename: a.filename,
@@ -518,6 +523,8 @@ export interface MessageCreateParams {
   stickerItems?: APIStickerItem[]
   messageReference?: { message_id?: string }
   flags?: number
+  /** Resolved role mentions; omitted for senders that do not model them. */
+  mentionRoles?: string[]
 }
 
 /**
@@ -577,8 +584,8 @@ export function createMessage(
 ): MessageObject {
   const msg = db.transaction(() => {
     db.prepare(
-      `INSERT INTO messages (id, channel_id, author_id, author_token, content, tts, flags, referenced_message_id, type, components, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`
+      `INSERT INTO messages (id, channel_id, author_id, author_token, content, tts, flags, referenced_message_id, type, components, mention_roles, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`
     ).run(
       params.messageId,
       params.channelId,
@@ -590,6 +597,7 @@ export function createMessage(
       params.messageReference?.message_id ?? null,
       params.type ?? 0,
       JSON.stringify(normalizeMessageComponents(params.components)),
+      JSON.stringify(params.mentionRoles ?? []),
       // As on Discord, the ID carries the creation time. Other IDs use "now".
       storedTimestampFromSnowflake(params.messageId)
     )
@@ -658,6 +666,9 @@ export function createMessage(
  * @param messageId - Message ID
  * @param payload - Update payload
  * @param baseUrl - Base URL
+ * @param mentionRoles - Resolved role mentions of the new content. Stored only
+ * when the payload has content; ignored for webhook and interaction messages,
+ * whose role mentions are not modeled
  * @returns Updated message object
  */
 export function updateMessage(
@@ -669,7 +680,8 @@ export function updateMessage(
     components?: MessageComponents | null
     flags?: number
   },
-  baseUrl: string
+  baseUrl: string,
+  mentionRoles?: string[]
 ): MessageObject | null {
   const row = db
     .prepare('SELECT * FROM messages WHERE id = ?')
@@ -681,9 +693,15 @@ export function updateMessage(
   const editedAt = toStoredTimestamp(new Date())
 
   if (payload.content !== undefined) {
+    const storedMentionRoles =
+      mentionRoles &&
+      row.author_token !== 'webhook' &&
+      row.author_token !== 'interaction'
+        ? JSON.stringify(mentionRoles)
+        : row.mention_roles
     db.prepare(
-      'UPDATE messages SET content = ?, edited_at = ? WHERE id = ?'
-    ).run(payload.content, editedAt, messageId)
+      'UPDATE messages SET content = ?, mention_roles = ?, edited_at = ? WHERE id = ?'
+    ).run(payload.content, storedMentionRoles, editedAt, messageId)
   }
 
   if (payload.components !== undefined) {

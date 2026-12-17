@@ -154,6 +154,7 @@ Notes:
 - **Webhook execution `wait`**: both `"true"` and `"1"` are truthy (discord.py sends `?wait=1`).
 - **Pins**: `GET /channels/:id/messages/pins` (new API) returns `{"items":[...],"has_more":false}`; `GET /channels/:id/pins` (old API) returns a flat array.
 - **Bulk-delete IDs**: 19-digit Snowflakes lose precision through `JSON.parse`, so they are extracted from the raw request text via regex (see `src/routes/channel-messages.ts`).
+- **`allowed_mentions.roles`** may hold integer Snowflakes (discord.py), so the field is also read from the raw request text (`src/validators/allowed-mentions.ts`).
 - **`embeds: null`** (sent by discordgo etc.) is treated as an empty array.
 - **`/users/%40me`**: percent-encoded `@me` is supported.
 - **Docker healthcheck** uses `127.0.0.1` explicitly (busybox `wget` resolves `localhost` to IPv6 on Alpine).
