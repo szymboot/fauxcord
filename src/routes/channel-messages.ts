@@ -46,6 +46,12 @@ import {
   type MessageCreatePayload,
   type PollCreatePayloadField,
 } from '../validators/message'
+import {
+  readAllowedMentions,
+  validateAllowedMentions,
+  type AllowedMentions,
+} from '../validators/allowed-mentions'
+import { resolveMentionRoles } from '../services/mention-roles'
 import { parseBulkDeleteMessages } from '../validators/bulk-delete'
 import { createPoll, getPollForMessage } from '../services/polls'
 import type { AppEnv, BotRecord } from '../middleware/auth'
@@ -185,6 +191,7 @@ export function createChannelMessageRoutes(
 
     const contentType = c.req.header('content-type') ?? ''
     let payload: Record<string, unknown>
+    let rawJson = ''
     const attachmentFiles: AttachmentInput[] = []
 
     if (contentType.includes('multipart/form-data')) {
@@ -193,7 +200,8 @@ export function createChannelMessageRoutes(
         const payloadJson = formData.get('payload_json')
         if (payloadJson !== null && typeof payloadJson !== 'string')
           return c.json({ message: '400: Bad Request', code: 0 }, 400)
-        const parsed: unknown = payloadJson ? JSON.parse(payloadJson) : {}
+        rawJson = payloadJson ?? ''
+        const parsed: unknown = rawJson ? JSON.parse(rawJson) : {}
         if (
           typeof parsed !== 'object' ||
           parsed === null ||
@@ -236,6 +244,8 @@ export function createChannelMessageRoutes(
         return c.json({ message: '400: Bad Request', code: 0 }, 400)
       }
     } else {
+      // Read the text first: Hono would rebuild it from already parsed JSON.
+      rawJson = await c.req.text().catch(() => '')
       payload = await parseJsonBody(c)
     }
     if (
@@ -259,12 +269,12 @@ export function createChannelMessageRoutes(
     if (!stickerItems)
       return c.json(validationError(unusableMessageStickersError()).body, 400)
 
-    const errors = validateMessageCreate(payload, hasAttachments)
-    if (hasPoll) {
-      Object.assign(
-        errors,
-        validatePollCreate(payload.poll as PollCreatePayloadField)
-      )
+    const allowedMentions = readAllowedMentions(rawJson)
+    const errors = {
+      ...validateMessageCreate(payload, hasAttachments),
+      ...validateAllowedMentions(allowedMentions),
+      ...(hasPoll &&
+        validatePollCreate(payload.poll as PollCreatePayloadField)),
     }
     if (Object.keys(errors).length > 0) {
       return c.json(validationError(errors).body, 400)
@@ -337,6 +347,12 @@ export function createChannelMessageRoutes(
                   { message_id?: string } | undefined,
                 flags: payload.flags as number | undefined,
                 stickerItems,
+                mentionRoles: resolveMentionRoles(
+                  db,
+                  channelId,
+                  payload.content,
+                  allowedMentions as AllowedMentions | null | undefined
+                ),
               },
               baseUrl,
               () => {
@@ -410,6 +426,9 @@ export function createChannelMessageRoutes(
       return c.json(err.body, 403)
     }
 
+    // Read the text first: Hono would rebuild it from already parsed JSON.
+    const rawJson = await c.req.text().catch(() => '')
+    const allowedMentions = readAllowedMentions(rawJson)
     const payload = (await parseJsonBody(c)) as Pick<
       MessageCreatePayload,
       'content' | 'embeds' | 'components'
@@ -421,12 +440,26 @@ export function createChannelMessageRoutes(
       : null
     if (currentError) return c.json(currentError.body, currentError.status)
 
-    const errors = validateMessageCreate(payload)
+    const errors = {
+      ...validateMessageCreate(payload),
+      ...validateAllowedMentions(allowedMentions),
+    }
     if (Object.keys(errors).length > 0) {
       return c.json(validationError(errors).body, 400)
     }
 
-    const updated = updateMessage(db, messageId, payload, baseUrl)
+    const updated = updateMessage(
+      db,
+      messageId,
+      payload,
+      baseUrl,
+      resolveMentionRoles(
+        db,
+        channelId,
+        payload.content,
+        allowedMentions as AllowedMentions | null | undefined
+      )
+    )
     return c.json(updated)
   })
 

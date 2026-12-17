@@ -1,3 +1,5 @@
+import { parseJsonNumbersAsText } from './common'
+
 /**
  * Whether a value is a canonical Snowflake string: unsigned 64-bit decimal
  * without leading zeros, as bulk deletion accepts message IDs.
@@ -14,24 +16,13 @@ export function isSnowflakeString(value: unknown): value is string {
 
 /**
  * Reads the `messages` array of a bulk-delete body without rounding unquoted
- * Snowflakes. Node 24's JSON reviver source preserves integer tokens while
- * JSON.parse validates the complete JSON syntax, structure, escaping and
- * duplicate-key semantics.
+ * Snowflakes.
  * @param rawBody - Original request body
  * @returns Unvalidated entries, numbers as their source text, or null without a
  * JSON object holding a `messages` array
  */
 export function readBulkDeleteEntries(rawBody: string): unknown[] | null {
-  let payload: unknown
-  try {
-    payload = JSON.parse(
-      rawBody,
-      (_key: string, value: unknown, context?: { source: string }) =>
-        typeof value === 'number' ? context?.source : value
-    ) as unknown
-  } catch {
-    return null
-  }
+  const payload = parseJsonNumbersAsText(rawBody)
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return null
   }

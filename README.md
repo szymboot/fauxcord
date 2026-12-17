@@ -8,6 +8,7 @@ Run integration tests for Discord bots and applications without connecting to th
 - **Discord API v10 compatible** — Covers channels, Guilds, messages, Webhooks, and OAuth2
 - **Stateful consistency** — Messages created via POST can be retrieved via GET
 - **Test control API** — Set up and reset test environments via `/_test/*`, including simulated users clicking bot-message buttons (`POST /_test/interactions` with `type: 3`)
+- **Role mentions** — `mention_roles` of bot messages follows the content and `allowed_mentions`, so tests can prove that a message shows a role mention without pinging the role (see [docs/test-api.md](./docs/test-api.md#role-mentions))
 - **Rate Limit headers** — Discord-compatible headers attached to responses (dummy values)
 - **Snowflake IDs** — Automatically generates Discord-compatible IDs
 - **File attachments** — Supports file uploads via multipart/form-data

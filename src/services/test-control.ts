@@ -827,11 +827,12 @@ export function getTestMessages(
   created_at: string
   timestamp: string
   components: MessageComponents
+  mention_roles: string[]
   sticker_items?: APIStickerItem[]
 }[] {
   const messages = db
     .prepare(
-      'SELECT id, content, author_token, created_at, components FROM messages WHERE channel_id = ? ORDER BY id'
+      'SELECT id, content, author_token, created_at, components, mention_roles FROM messages WHERE channel_id = ? ORDER BY id'
     )
     .all(channelId) as {
     id: string
@@ -839,6 +840,7 @@ export function getTestMessages(
     author_token: string | null
     created_at: string
     components: string
+    mention_roles: string
   }[]
   return messages.map((message) => {
     const items = getMessageStickerItems(db, message.id)
@@ -846,6 +848,7 @@ export function getTestMessages(
       ...message,
       timestamp: formatStoredTimestamp(message.created_at),
       components: JSON.parse(message.components) as MessageComponents,
+      mention_roles: JSON.parse(message.mention_roles) as string[],
       ...(items.length > 0 && { sticker_items: items }),
     }
   })
