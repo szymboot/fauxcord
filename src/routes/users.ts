@@ -9,6 +9,7 @@ import type { Database } from '../db'
 import { DiscordErrorCode, discordError, validationError } from '../errors'
 import {
   getBotUser,
+  getOAuth2CurrentUser,
   getUser,
   getApplication,
   updateBotUser,
@@ -93,6 +94,38 @@ function requireOAuthApplicationAccess(
 }
 
 /**
+ * Answers `GET /users/@me` (also reached as `/users/%40me`). A bot token gets
+ * its bot user. An OAuth2 user access token with the `identify` scope gets the
+ * token's user; a token without a user (client credentials) or whose user no
+ * longer exists gets `401`, and one without `identify` gets `403` / `50001`,
+ * like the other Bearer scope checks of this router.
+ * @param c - Request context
+ * @param db - Database
+ * @returns The current user response
+ */
+function respondCurrentUser(c: Context<AppEnv>, db: Database): Response {
+  const bot = c.get('bot')
+  if (bot) {
+    const user = getBotUser(db, bot.token)
+    return user
+      ? c.json(user)
+      : c.json({ message: '401: Unauthorized', code: 0 }, 401)
+  }
+
+  const accessToken = c.get('accessToken')
+  const scopes = accessToken?.scope.split(' ') ?? []
+  const user = accessToken?.user_id
+    ? getOAuth2CurrentUser(db, accessToken.user_id, scopes)
+    : null
+  if (!user) {
+    return c.json({ message: '401: Unauthorized', code: 0 }, 401)
+  }
+  return scopes.includes('identify')
+    ? c.json(user)
+    : c.json({ message: '403: Forbidden', code: 50_001 }, 403)
+}
+
+/**
  * Creates the Users API routes.
  * @param db - Database
  * @param eventControls - Gateway test controls cleared when the bot leaves
@@ -104,18 +137,8 @@ export function createUserRoutes(
 ): Hono<AppEnv> {
   const app = new Hono<AppEnv>()
 
-  // GET /users/@me — Retrieve the authenticated bot user's information
-  app.get('/users/@me', (c) => {
-    const bot = c.get('bot')
-    if (!bot) {
-      return c.json({ message: '401: Unauthorized', code: 0 }, 401)
-    }
-
-    const user = getBotUser(db, bot.token)
-    return user
-      ? c.json(user)
-      : c.json({ message: '401: Unauthorized', code: 0 }, 401)
-  })
+  // GET /users/@me — Retrieve the bot user or the OAuth2 token's user
+  app.get('/users/@me', (c) => respondCurrentUser(c, db))
 
   // PATCH /users/@me — Update the authenticated bot user's profile
   app.patch('/users/@me', async (c) => {
@@ -152,16 +175,7 @@ export function createUserRoutes(
     // Calling decodeURIComponent again would double-decode (e.g. %25me → %me) and throw an exception
     const userId = c.req.param('userId')
 
-    if (userId === '@me') {
-      const bot = c.get('bot')
-      if (!bot) {
-        return c.json({ message: '401: Unauthorized', code: 0 }, 401)
-      }
-      const user = getBotUser(db, bot.token)
-      return user
-        ? c.json(user)
-        : c.json({ message: '401: Unauthorized', code: 0 }, 401)
-    }
+    if (userId === '@me') return respondCurrentUser(c, db)
 
     const user = getUser(db, userId)
     if (!user) {

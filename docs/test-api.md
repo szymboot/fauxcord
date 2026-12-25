@@ -2974,7 +2974,9 @@ curl -X POST http://localhost:3000/_test/oauth2/tokens \
 The response is `201` with a standard token response. Missing or malformed
 fields, an unsupported field or a non-object body return `400` (field errors use
 code `50035`) and issue nothing. The token works as `Authorization: Bearer …`
-(for example `GET /oauth2/@me` reports the chosen user), expires after
+(for example `GET /oauth2/@me` reports the chosen user, and with `identify`
+`GET /users/@me` answers that user; see
+[Signing a user in](./getting-started.md#signing-a-user-in-get-usersme-with-a-bearer-token)), expires after
 `expires_in`, and `POST /oauth2/token/revoke` revokes it by access or refresh
 token. When `client_id` is the user ID of a registered bot (Fauxcord's
 application ID convention), the client is linked to that setup, so the token is

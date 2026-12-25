@@ -46,6 +46,7 @@ import {
   seedGuild,
   seedChannel,
   seedMember,
+  seedBearerCredential,
 } from './test-helpers'
 import { closeDatabase } from './db'
 import { validateAuditLogQuery } from './validators/audit-log'
@@ -306,6 +307,32 @@ describe('Test API audit-log schema contract', () => {
       closeDatabase(db)
     }
   })
+})
+
+describe('GET /users/@me OAuth2 user token schema contract', () => {
+  it.each(['identify', 'identify email'])(
+    'returns the Discord UserPIIResponse schema for scope %s',
+    async (scope) => {
+      const { db, app } = createFullTestApp()
+      try {
+        const { bearerToken } = seedBearerCredential(db)
+        db.prepare(
+          'UPDATE oauth2_access_tokens SET scope = ? WHERE token = ?'
+        ).run(scope, bearerToken)
+        const response = await app.request('/api/v10/users/@me', {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        })
+        expect(response.status).toBe(200)
+        const body: unknown = await response.json()
+        const validate = ajv.compile({
+          $ref: 'https://discord.com/spec#/components/schemas/UserPIIResponse',
+        })
+        expect(validate(body), JSON.stringify(validate.errors)).toBe(true)
+      } finally {
+        closeDatabase(db)
+      }
+    }
+  )
 })
 
 describe('Test API member join schema contract', () => {
