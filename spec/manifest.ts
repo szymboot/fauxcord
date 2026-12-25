@@ -920,6 +920,9 @@ const LEGACY_MANIFEST: LegacySpecEndpoint[] = [
   // ─── Users ──────────────────────────────────────────────────────────────────
 
   {
+    // Contract-tested with a bot token here; the OAuth2 user-token answer
+    // (`identify`, optionally `email`) is validated against UserPIIResponse in
+    // src/spec-contract.test.ts.
     specPath: '/users/@me',
     method: 'get',
     successStatus: 200,

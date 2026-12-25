@@ -511,6 +511,73 @@ command permission edits) and, because it keeps the client, is deleted with the
 setup by `DELETE /_test/setup/:token`. An expired access token can still be
 refreshed.
 
+### Signing a user in: `GET /users/@me` with a Bearer token
+
+A dashboard that signs a user in through OAuth2 calls `GET /users/@me` with the
+user's access token to learn who signed in. Fauxcord answers an unexpired
+`Authorization: Bearer <access_token>` of a user with the user the token is
+bound to, not with the application's bot. It is a bot only when the token's
+user ID belongs to one (a test bound the token to a bot's ID with
+`POST /_test/oauth2/tokens`, or registered a bot under the fixed sign-in ID
+below). The answer is the same under `/api/v10`, `/api` and bare paths, and for
+`/users/@me` and `/users/%40me`. The token can come from the
+authorization-code flow (`GET /oauth2/authorize` → `POST /oauth2/token`;
+Fauxcord renders no sign-in or consent page: `/oauth2/authorize` redirects to
+`redirect_uri` at once with a code for the fixed user `2222222222222222222`, see
+[Acting as a user](#acting-as-a-user)), from the `refresh_token` grant, or from
+[`POST /_test/oauth2/tokens`](./test-api.md#post-_testoauth2tokens--issue-a-bearer-token-for-a-chosen-user)
+for any registered user, so several users of one application can sign in.
+
+```bash
+curl http://localhost:3000/api/v10/users/@me \
+  -H "Authorization: Bearer mock_access_token_…"
+```
+
+```json
+{
+  "id": "2222222222222222222",
+  "username": "MockUser",
+  "discriminator": "0",
+  "avatar": null,
+  "bot": false,
+  "flags": 0,
+  "public_flags": 0,
+  "global_name": null,
+  "primary_guild": null,
+  "mfa_enabled": false,
+  "locale": "en-US"
+}
+```
+
+The common fields (`id`, `username`, `discriminator`, `avatar`, `flags`,
+`public_flags`, `global_name`, `primary_guild`) are the same as in
+`GET /users/{user_id}` and in the `user` of `GET /oauth2/@me`; `bot` matches
+`GET /users/{user_id}` (`GET /oauth2/@me` omits it). The
+current-user-only fields follow the bot's answer and the spec's
+`UserPIIResponse`: `mfa_enabled` is always `false` and `locale` always
+`"en-US"`.
+
+| Token                                                        | Response                                                      |
+| ------------------------------------------------------------ | ------------------------------------------------------------- |
+| User token with `identify`                                   | `200`, the user object without `email` and `verified`         |
+| User token with `identify` and `email`                       | `200`, the user object plus `"email": null, "verified": false` |
+| User token without `identify` (also `email` alone)           | `403` `{"message":"403: Forbidden","code":50001}`             |
+| Unknown, expired or revoked token                            | `401` `{"message":"401: Unauthorized","code":0}`              |
+| Token without a user (client credentials) or a deleted user  | `401` `{"message":"401: Unauthorized","code":0}`              |
+| Bot token                                                    | `200`, the bot user (unchanged)                               |
+
+Discord documents that `identify` allows `/users/@me` without an email and that
+`email` adds the email if the user has one. Fauxcord stores no email for users,
+so with the `email` scope every user has none: `email` is `null` and `verified`
+is `false`. The committed spec lists only `identify` as the OAuth2 scope of this
+operation, so Fauxcord requires it; the `403` / `50001` answer without it
+mirrors Fauxcord's other Bearer scope checks and **was not measured on real
+Discord**. With `DISABLE_AUTH=true`, an unregistered Bearer token stands for
+the dummy user `000000000000000000` with no scopes, so it gets `401` (or `403`
+if a test registered that user ID). `PATCH /users/@me` and
+`GET /users/@me/guilds` still answer bot tokens only, and the other
+`/users/@me/*` routes keep their current authentication.
+
 ## Environment variables
 
 | Variable       | Default                 | Description                                         |

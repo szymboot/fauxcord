@@ -60,6 +60,12 @@ export interface UserObject {
    * and `getUser()` deliberately omits it.
    */
   verified?: boolean
+  /**
+   * The account's email. Only the current user's own `/users/@me` answer to an
+   * OAuth2 token with the `email` scope carries it; Fauxcord stores no email,
+   * so it is always null there.
+   */
+  email?: string | null
 }
 
 /**
@@ -186,6 +192,34 @@ export function getUser(db: Database, userId: string): UserObject | null {
         public_flags: 0,
         global_name: user.global_name ?? null,
         primary_guild: null,
+      }
+    : null
+}
+
+/**
+ * Retrieves the current user (`GET /users/@me`) of an OAuth2 user access
+ * token. The common fields match `getUser()`; the current-user-only fields
+ * follow the bot's answer (`mfa_enabled: false`, `locale: "en-US"`). Discord
+ * returns `email` and `verified` only with the `email` scope; Fauxcord stores
+ * no email for users, so with that scope the user has none (`email: null`) and
+ * `verified` is false. Scope checks are the caller's job.
+ * @param db - Database
+ * @param userId - ID of the token's user
+ * @param scopes - Scopes granted to the token
+ * @returns User object, or null when the user does not exist
+ */
+export function getOAuth2CurrentUser(
+  db: Database,
+  userId: string,
+  scopes: readonly string[]
+): UserObject | null {
+  const user = getUser(db, userId)
+  return user
+    ? {
+        ...user,
+        mfa_enabled: false,
+        locale: 'en-US',
+        ...(scopes.includes('email') && { email: null, verified: false }),
       }
     : null
 }
